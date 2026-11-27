@@ -60,46 +60,77 @@ class LimitsTests(TLSFixture):
             await device.send(Kind.TELEMETRY, payload)
             await self.assert_error_and_eof(device, Error.RATE_LIMIT_EXCEEDED)
 
-    async def test_DT6_DT7_admission_boundaries(self):
-        from unittest.mock import AsyncMock, MagicMock
+    async def test_DT4_message_21_is_rejected_without_refill(self):
+        device = await self.device()
+        identifier = await device.authenticate(self.store.issue())
+        session = self.app.active[identifier]
+        from types import SimpleNamespace
 
-        hold_session = asyncio.Event()
-        hold_handshake = asyncio.Event()
+        # Keep the real event-loop deadlines while freezing the session's bucket clock.
+        loop = asyncio.get_running_loop()
+        fixed = loop.time()
+        session.loop = SimpleNamespace(time=lambda: fixed, create_future=loop.create_future)
+        async with asyncio.timeout(3):
+            for _ in range(21):
+                await device.report()
+            await self.assert_error_and_eof(device, Error.RATE_LIMIT_EXCEEDED)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone(), (60,))
 
-        async def handler(*_):
-            await hold_session.wait()
+    async def test_DT6_DT7_admission_with_real_loopback_connections(self):
+        from cs_proto.client import client_context
+        from cs_proto.transport import server_context
 
-        def accept(gate, index, *, handshake_wait=None):
-            writer = MagicMock()
-            writer.get_extra_info.return_value = (f'fixture-{index}', 1)
-            async def start_tls(*_, **__):
-                if handshake_wait is not None:
-                    await handshake_wait.wait()
+        async def handler(reader, *_):
+            await reader.read()
 
-            writer.start_tls = AsyncMock(side_effect=start_tls)
-            gate.accept(None, writer)
-            return writer
+        for maximum, tls in ((10, False), (100, True)):
+            with self.subTest(maximum=maximum):
+                transport = Transport(server_context(self.cert, self.key), handler)
+                accept = transport.accept
+                next_peer = iter(range(maximum + 1))
 
-        handshake_gate = Transport(None, handler)
-        connection_gate = Transport(None, handler)
-        try:
-            handshakes = [accept(handshake_gate, i, handshake_wait=hold_handshake) for i in range(10)]
-            await asyncio.sleep(0)
-            self.assertTrue(all(writer.start_tls.await_count == 1 for writer in handshakes))
-            self.assertTrue(accept(handshake_gate, 10).close.called)
+                def accept_loopback(reader, writer):
+                    # Each real socket represents a different source IP for admission.
+                    # This host has only one usable IPv4 loopback address.
+                    peer = f'fixture-{next(next_peer)}'
+                    get_info = writer.get_extra_info
 
-            connections = []
-            for start in range(0, 100, 10):
-                connections.extend(accept(connection_gate, i) for i in range(start, start + 10))
-                await asyncio.sleep(0)
-            self.assertEqual(len(connection_gate.tasks), 100)
-            self.assertTrue(all(not writer.close.called for writer in connections))
-            self.assertTrue(accept(connection_gate, 100).close.called)
-        finally:
-            tasks = [*handshake_gate.tasks, *connection_gate.tasks]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+                    def get_extra_info(name, default=None):
+                        return (peer, 1) if name == 'peername' else get_info(name, default)
+
+                    with patch.object(writer, 'get_extra_info', get_extra_info):
+                        accept(reader, writer)
+
+                transport.accept = accept_loopback
+                listener = await transport.start('127.0.0.1', 0)
+                port = listener.sockets[0].getsockname()[1]
+                writers = []
+                try:
+                    async with asyncio.timeout(5):
+                        for _ in range(maximum):
+                            options = (dict(ssl=client_context(self.cert), server_hostname='localhost')
+                                       if tls else {})
+                            _, writer = await asyncio.open_connection('127.0.0.1', port, **options)
+                            writers.append(writer)
+                        while len(transport.tasks) < maximum:
+                            await asyncio.sleep(0)
+                        if tls:
+                            self.assertEqual(sum(transport.connections.values()), 100)
+                        else:
+                            self.assertEqual(transport.handshakes, 10)
+                        reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                        writers.append(writer)
+                        self.assertEqual(await reader.read(), b'')
+                        self.assertEqual(len(transport.tasks), maximum)
+                finally:
+                    listener.close()
+                    for writer in writers:
+                        writer.close()
+                    tasks = list(transport.tasks)
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await listener.wait_closed()
 
     async def test_DT8_DT10_telemetry_limits_over_tls(self):
         device = await self.device()
