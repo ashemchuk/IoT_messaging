@@ -512,7 +512,7 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
     async def test_DT1_DT2_ip_gate_preserves_live_session(self):
         live = await self.device()
         identifier = await live.authenticate(self.store.issue())
-        now = [100]
+        now = [self.app.admission.clock() + 61]
         with patch.object(self.app.admission, 'clock', lambda: now[0]):
             for registration, limit in [(True, 5), (False, 10)]:
                 waiting = await self.device()
