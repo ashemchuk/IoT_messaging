@@ -1,10 +1,12 @@
 import asyncio
 import hashlib
+import json
 from pathlib import Path
 import secrets
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -166,6 +168,60 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
         ), 3)
         self.writers.append(writer)
         return Device(reader, writer, self.path / filename)
+
+    async def test_IT1_IT3_CT6_server_entrypoint(self):
+        runtime = self.path / 'runtime'
+        runtime.mkdir()
+        for name in ('master', 'integrity'):
+            path = runtime / name
+            path.write_bytes(secrets.token_bytes(32))
+            path.chmod(0o600)
+        database = runtime / 'iot.sqlite'
+        control = runtime / 'manifest.json'
+        checkpoint = runtime / 'checkpoint.json'
+        config = runtime / 'config.json'
+        source = runtime / 'protected.py'
+        source.write_text('enabled = True\n')
+        config.write_text(json.dumps(dict(
+            port=0, cert=str(self.cert), tls_key=str(self.key), database=str(database),
+            master_key=str(runtime / 'master'), integrity_key=str(runtime / 'integrity'),
+            manifest=str(control), checkpoint=str(checkpoint),
+        )))
+
+        async def run(module, *args, stdin=None):
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, '-m', module, *args, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(stdin), 5)
+                return proc.returncode, out, err
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+
+        status, _, err = await run('cs_proto.server', config, '--init')
+        self.assertEqual(status, 0, err)
+        status, _, err = await run('cs_proto.verifier', 'manifest', control, config, source)
+        self.assertEqual(status, 0, err)
+        status, _, err = await run('cs_proto.verifier', 'verify', control, checkpoint, database,
+                                   runtime / 'integrity')
+        self.assertEqual(status, 0, err)
+        status, out, err = await run('cs_proto.server', config, stdin=b'issue\naudit\nquit\n')
+        self.assertEqual(status, 0, err)
+        self.assertIn(b'token_issued', out)
+        source.write_text('enabled = False\n')
+        status, out, err = await run('cs_proto.server', config)
+        self.assertNotEqual(status, 0)
+        self.assertNotIn(b'Listening', out)
+        self.assertIn(b'protected file mismatch', err)
+        source.write_text('enabled = True\n')
+        config.write_text('{}')
+        status, _, _ = await run('cs_proto.verifier', 'verify', control, checkpoint, database,
+                                  runtime / 'integrity')
+        self.assertNotEqual(status, 0)
+        self.assertTrue(checkpoint.with_suffix('.failed').exists())
 
     async def test_AT1_AT2(self):
         with self.assertRaises(ssl.SSLCertVerificationError):
