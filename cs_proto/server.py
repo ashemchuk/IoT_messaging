@@ -1,0 +1,113 @@
+"""Run the TLS server and its local operator console."""
+
+import argparse
+import asyncio
+from contextlib import suppress
+import fcntl
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+import threading
+import time
+
+from cs_proto.application import Application
+from cs_proto.store import IntegrityError, Store, read_secret
+from cs_proto.transport import Transport, server_context
+from cs_proto.verifier import examine, manifest
+from cs_proto.wire import FrameError
+
+
+def require_checkpoint(config):
+    checkpoint = Path(config['checkpoint'])
+    if checkpoint.with_suffix('.failed').exists() or time.time() - checkpoint.stat().st_mtime > 65:
+        raise IntegrityError('verifier reported failure or checkpoint expired')
+    return json.loads(checkpoint.read_text())
+
+
+async def console(app, stop):
+    lines = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    def read():
+        for line in sys.stdin:
+            loop.call_soon_threadsafe(lines.put_nowait, line)
+        loop.call_soon_threadsafe(lines.put_nowait, None)
+
+    threading.Thread(target=read, daemon=True).start()
+    while (line := await lines.get()) is not None:
+        try:
+            words = shlex.split(line)
+            if words == ['quit']:
+                stop.set()
+                return
+            if words:
+                print(await app.admin(words), flush=True)
+        except (ValueError, FrameError, IntegrityError) as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+
+
+async def monitor(app, config, stop):
+    while True:
+        await asyncio.sleep(1)
+        try:
+            require_checkpoint(config)
+        except (OSError, ValueError, IntegrityError) as exc:
+            print(f'Integrity check failed: {exc}', file=sys.stderr, flush=True)
+            try:
+                app.store.audit('verifier_failure', 'system')
+            finally:
+                stop.set()
+            return
+
+
+async def serve(store, config):
+    app = Application(store, queue_size=config.get('queue_size', 32),
+                      quota=config.get('telemetry_quota', 100_000))
+    transport = Transport(server_context(config['cert'], config['tls_key']), app.handle,
+                          blocked=app.admission.blocked, audit=store.audit)
+    listener = await transport.start(config.get('host', '127.0.0.1'), config.get('port', 8443))
+    stop = asyncio.Event()
+    tasks = [asyncio.create_task(app.work()), asyncio.create_task(console(app, stop)),
+             asyncio.create_task(monitor(app, config, stop))]
+    async with listener:
+        print(f'Listening on {listener.sockets[0].getsockname()}', flush=True)
+        try:
+            await stop.wait()
+        finally:
+            for task in tasks + list(transport.tasks):
+                task.cancel()
+            await asyncio.gather(*tasks, *transport.tasks, return_exceptions=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('config', type=Path)
+    parser.add_argument('--init', action='store_true', help='initialize the database before verification')
+    args = parser.parse_args()
+    os.umask(0o027)
+    config = json.loads(args.config.read_text())
+    integrity = read_secret(config['integrity_key'])
+    master = read_secret(config['master_key'])
+    if master == integrity:
+        parser.error('master and integrity keys must differ')
+    with open(config['database'] + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not args.init:
+            expected = json.loads(Path(config['manifest']).read_text())
+            if str(args.config.resolve()) not in expected or manifest(Path(path) for path in expected) != expected:
+                raise IntegrityError('protected file mismatch')
+            examine(config['database'], integrity, require_checkpoint(config))
+        store = Store(config['database'], master, integrity)
+        try:
+            if not args.init:
+                store.reset_sessions()
+                with suppress(KeyboardInterrupt):
+                    asyncio.run(serve(store, config))
+        finally:
+            store.db.close()
+
+
+if __name__ == '__main__':
+    main()
