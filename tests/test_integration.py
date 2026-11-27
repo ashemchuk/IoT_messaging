@@ -1,0 +1,185 @@
+import asyncio
+import hashlib
+from pathlib import Path
+import secrets
+import ssl
+import subprocess
+import tempfile
+import unittest
+
+from cs_proto.application import Application
+from cs_proto.client import Device, client_context
+from cs_proto.limits import Admission
+from cs_proto.session import proof
+from cs_proto.store import IntegrityError, Store
+from cs_proto.transport import Transport, server_context
+from cs_proto.verifier import examine
+from cs_proto.wire import Error, FrameError, Kind, encode, receive
+
+
+class DatabaseTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / 'database'
+        self.integrity = secrets.token_bytes(32)
+        self.store = Store(self.path, secrets.token_bytes(32), self.integrity)
+        self.addCleanup(self.store.db.close)
+
+    def test_AT5_AT6_TR6_TR15_CT2_CT3(self):
+        from unittest.mock import patch
+
+        with patch('cs_proto.store.milliseconds', return_value=1000):
+            expired = self.store.issue()
+        with patch('cs_proto.store.milliseconds', return_value=601000):
+            self.assertIsNone(self.store.register(expired))
+        token = self.store.issue()
+        identifier, old = self.store.register(token)
+        self.assertIsNone(self.store.register(token))
+        self.assertNotEqual(self.store.db.execute('SELECT ciphertext FROM devices').fetchone()[0], old)
+        self.assertIsNotNone(self.store.db.execute(
+            'SELECT 1 FROM tokens WHERE digest=?', (hashlib.sha256(token).digest(),)
+        ).fetchone())
+        self.assertNotIn(token, self.path.read_bytes() + Path(f'{self.path}-wal').read_bytes())
+        self.store.change_status(identifier, 'REVOKED')
+        one, two = self.store.issue(identifier), self.store.issue(identifier)
+        recovered, new = self.store.register(one)
+        self.assertEqual(recovered, identifier)
+        self.assertNotEqual(old, new)
+        self.assertEqual(self.store.key_for(identifier), new)
+        self.assertIsNone(self.store.register(two))
+
+    def test_IT4_IT9(self):
+        self.store.register(self.store.issue())
+        checkpoint = examine(self.path, self.integrity, None)
+        self.store.db.execute("UPDATE security_events SET event='altered' WHERE id=1")
+        with self.assertRaises(IntegrityError):
+            examine(self.path, self.integrity, checkpoint)
+        self.store.db.execute("UPDATE devices SET status='BLOCKED'")
+        with self.assertRaises(IntegrityError):
+            self.store.key_for(1)
+
+    def test_DT8_DT10_TR14(self):
+        device, _ = self.store.register(self.store.issue())
+        old = self.store.open_session(device)
+        self.store.save_telemetry(old, 0, [(f'n{i}', '1') for i in range(64)], 64)
+        self.store.change_status(device, 'BLOCKED')
+        self.store.change_status(device, 'ACTIVE')
+        new = self.store.open_session(device)
+        for sid, name, quota, code in [
+            (old, 'n0', 65, Error.ACCESS_REVOKED),
+            (new, 'new', 65, Error.RESOURCE_LIMIT_EXCEEDED),
+            (new, 'n0', 64, Error.RESOURCE_LIMIT_EXCEEDED),
+        ]:
+            with self.assertRaises(FrameError) as error:
+                self.store.save_telemetry(sid, 0, [(name, '1')], quota)
+            self.assertEqual(error.exception.code, code)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 64)
+
+
+class AdmissionTests(unittest.TestCase):
+    def test_DT1_DT2(self):
+        for registration, limit in [(True, 5), (False, 10)]:
+            clock = [0]
+            admission = Admission(lambda *_: None, lambda: clock[0])
+            for _ in range(limit):
+                admission.record('one', registration=registration)
+            with self.assertRaises(FrameError) as error:
+                admission.record('one', registration=registration)
+            self.assertEqual(error.exception.code, Error.RATE_LIMIT_EXCEEDED)
+            clock[0] = 59
+            self.assertTrue(admission.blocked('one'))
+            self.assertFalse(admission.blocked('two'))
+            clock[0] = 60
+            admission.record('one', registration=registration)
+
+
+class TLSTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.path = Path(directory.name)
+        cls.cert = cls.path / 'certificate.pem'
+        cls.key = cls.path / 'key.pem'
+        subprocess.run(
+            ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+             '-subj', '/CN=localhost', '-keyout', cls.key, '-out', cls.cert],
+            check=True, capture_output=True,
+        )
+
+    async def asyncSetUp(self):
+        self.store = Store(':memory:', secrets.token_bytes(32), secrets.token_bytes(32))
+        self.app = Application(self.store)
+        self.transport = Transport(server_context(self.cert, self.key), self.app.handle,
+                                   blocked=self.app.admission.blocked, audit=self.store.audit)
+        self.listener = await self.transport.start('127.0.0.1', 0)
+        self.port = self.listener.sockets[0].getsockname()[1]
+        self.worker = asyncio.create_task(self.app.work())
+        self.writers = []
+
+    async def asyncTearDown(self):
+        self.listener.close()
+        for writer in self.writers:
+            writer.close()
+        tasks = [self.worker, *self.transport.tasks]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self.listener.wait_closed()
+        self.store.db.close()
+
+    async def device(self, *, context=None, name='localhost', filename='device.bin'):
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(
+            '127.0.0.1', self.port, ssl=context or client_context(self.cert), server_hostname=name,
+        ), 3)
+        self.writers.append(writer)
+        return Device(reader, writer, self.path / filename)
+
+    async def test_AT1_AT2(self):
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            await self.device(context=ssl.create_default_context())
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            await self.device(name='other.example')
+
+    async def test_AT3_AT8_AT12_PT22_PT25_TR1(self):
+        device = await self.device()
+        identifier = await device.authenticate(self.store.issue())
+        self.assertEqual(device.credentials.stat().st_mode & 0o777, 0o600)
+        duplicate = await self.device()
+        with self.assertRaises(FrameError):
+            await duplicate.authenticate()
+        await device.report()
+        self.assertEqual(await self.app.admin(f'mode {identifier} sleep'.split()), '1')
+        self.assertEqual(await self.app.admin(f'mode {identifier} normal'.split()), 'BUSY')
+        _, command = await device.next({Kind.COMMAND})
+        await device.execute(*command)
+        await device.report()
+        self.assertEqual(device.mode, 'sleep')
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 6)
+        self.assertEqual(self.store.db.execute('SELECT outcome FROM commands').fetchone()[0], 'reported')
+        self.assertEqual(await self.app.admin(['block', str(identifier)]), 'BLOCKED')
+        self.assertEqual(await receive(device.reader), (Kind.ERROR, bytes([Error.ACCESS_REVOKED])))
+        self.assertEqual(await device.reader.read(), b'')
+        await self.app.admin(['unblock', str(identifier)])
+        again = await self.device()
+        self.assertEqual(await again.authenticate(), identifier)
+
+    async def test_AT4_unknown_device(self):
+        device = await self.device()
+        await device.send(Kind.REGISTER, secrets.token_bytes(16))
+        self.assertEqual(await receive(device.reader), (Kind.ERROR, bytes([Error.REGISTRATION_FAILED])))
+        device = await self.device()
+        await device.send(Kind.HELLO, b'\x00\x00\x00\x01')
+        _, nonce = await receive(device.reader)
+        await device.send(Kind.AUTH, proof(secrets.token_bytes(32), 1, nonce))
+        self.assertEqual(await receive(device.reader), (Kind.ERROR, bytes([Error.AUTHENTICATION_FAILED])))
+
+    async def test_PT1_PT18_PT26(self):
+        device = await self.device()
+        device.writer.write(encode(Kind.TELEMETRY))
+        self.assertEqual(await receive(device.reader), (Kind.ERROR, bytes([Error.INVALID_STATE])))
+        device = await self.device()
+        await device.send(Kind.ERROR, bytes([Error.INVALID_STATE]))
+        self.assertEqual(await device.reader.read(), b'')
