@@ -67,3 +67,16 @@ class AuditRetentionTests(unittest.TestCase):
         self.store.audit('retry_event', 'test')
         self.assertEqual(examine(self.database, self.key, None)['number'], 5)
         self.assertEqual(len(list(self.archive.glob('*.jsonl'))), 1)
+
+
+    def test_existing_large_audit_converges_on_first_append(self):
+        self.store.audit_keep_rows = 50
+        for _ in range(20):
+            self.store.audit('existing_event', 'test')
+        previous = examine(self.database, self.key, None)
+        self.store.audit_keep_rows = 4
+        self.store.audit('new_event', 'test')
+        self.assertLessEqual(self.store.db.execute(
+            'SELECT count(*) FROM security_events'
+        ).fetchone()[0], 4)
+        self.assertEqual(examine(self.database, self.key, previous)['number'], 21)

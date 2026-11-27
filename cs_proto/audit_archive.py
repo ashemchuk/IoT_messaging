@@ -10,8 +10,17 @@ def archive_directory(database):
     return Path(str(database) + '.audit')
 
 
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def save_segment(directory, rows):
     directory.mkdir(mode=0o750, exist_ok=True)
+    sync_directory(directory.parent)
     first, last = rows[0][0], rows[-1][0]
     destination = directory / f'{first:020d}-{last:020d}.jsonl'
     content = ''.join(
@@ -28,11 +37,7 @@ def save_segment(directory, rows):
         except FileExistsError:
             if destination.read_bytes() != content:
                 raise OSError('existing audit archive segment differs from database') from None
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        sync_directory(directory)
 
 
 def read_segments(directory, boundary):

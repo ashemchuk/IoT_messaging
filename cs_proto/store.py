@@ -290,20 +290,22 @@ class Store:
         return 0, bytes(32)
 
     def rotate_audit(self, identifier, base):
-        if self.audit_archive is None or identifier - base <= self.audit_keep_rows:
+        if self.audit_archive is None:
             return
-        rows = self.db.execute(
-            'SELECT * FROM security_events ORDER BY id LIMIT ?', (self.audit_keep_rows // 2,)
-        ).fetchall()
-        if len(rows) != self.audit_keep_rows // 2 or rows[0][0] != base + 1:
-            raise IntegrityError('audit gap before rotation')
-        try:
-            save_segment(self.audit_archive, rows)
-        except OSError as exc:
-            raise sqlite3.OperationalError('cannot persist audit archive') from exc
-        end, *_, digest = rows[-1]
-        self.db.execute('INSERT OR REPLACE INTO audit_base VALUES (1, ?, ?)', (end, digest))
-        self.db.execute('DELETE FROM security_events WHERE id <= ?', (end,))
+        batch = self.audit_keep_rows // 2
+        while identifier - base > self.audit_keep_rows:
+            rows = self.db.execute(
+                'SELECT * FROM security_events ORDER BY id LIMIT ?', (batch,)
+            ).fetchall()
+            if len(rows) != batch or any(row[0] != base + i for i, row in enumerate(rows, 1)):
+                raise IntegrityError('audit gap before rotation')
+            try:
+                save_segment(self.audit_archive, rows)
+            except OSError as exc:
+                raise sqlite3.OperationalError('cannot persist audit archive') from exc
+            base, *_, digest = rows[-1]
+            self.db.execute('INSERT OR REPLACE INTO audit_base VALUES (1, ?, ?)', (base, digest))
+            self.db.execute('DELETE FROM security_events WHERE id <= ?', (base,))
 
     def _audit(self, event, actor, device):
         last = self.db.execute('SELECT id, digest FROM security_events ORDER BY id DESC LIMIT 1').fetchone()
