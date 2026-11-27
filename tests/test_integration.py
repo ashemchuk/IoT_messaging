@@ -3,6 +3,7 @@ import hashlib
 from pathlib import Path
 import secrets
 import ssl
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -205,6 +206,39 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
         _, nonce = await receive(device.reader)
         await device.send(Kind.AUTH, proof(secrets.token_bytes(32), 1, nonce))
         self.assertEqual(await receive(device.reader), (Kind.ERROR, bytes([Error.AUTHENTICATION_FAILED])))
+
+    async def test_AT7_AT9_AT13(self):
+        token = self.store.issue()
+        devices = await asyncio.gather(self.device(), self.device())
+        await asyncio.gather(*(device.send(Kind.REGISTER, token) for device in devices))
+        outcomes = await asyncio.gather(*(receive(device.reader) for device in devices))
+        self.assertCountEqual([kind for kind, _ in outcomes], [Kind.REGISTER_OK, Kind.ERROR])
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM devices').fetchone()[0], 1)
+        for device, (kind, payload) in zip(devices, outcomes):
+            if kind == Kind.REGISTER_OK:
+                await device.send(Kind.HELLO, (2).to_bytes(4, 'big'))
+                self.assertEqual(await receive(device.reader),
+                                 (Kind.ERROR, bytes([Error.AUTHENTICATION_FAILED])))
+            else:
+                self.assertEqual(payload, bytes([Error.REGISTRATION_FAILED]))
+        device = await self.device()
+        await device.send(Kind.HELLO, (1).to_bytes(4, 'big'))
+        _, nonce = await receive(device.reader)
+        await device.send(Kind.AUTH, proof(secrets.token_bytes(32), 1, nonce))
+        self.assertEqual(await receive(device.reader),
+                         (Kind.ERROR, bytes([Error.AUTHENTICATION_FAILED])))
+
+    async def test_PT20(self):
+        device = await self.device(filename='metrics.bin')
+        await device.authenticate(self.store.issue())
+        payload = struct.pack('!QBBB', 0, 1, 8, 3) + b'humidity101'
+        await device.send(Kind.TELEMETRY, payload)
+        self.assertEqual(await device.next({Kind.ERROR}),
+                         (Kind.ERROR, Error.INVALID_TELEMETRY))
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 0)
+        await device.report()
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 3)
 
     async def test_PT1_PT18_PT26(self):
         device = await self.device()
