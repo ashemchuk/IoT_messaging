@@ -543,7 +543,7 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         actual = loop.time
         fixed = [actual()]
-        with patch.object(loop, 'time', lambda: fixed[0]):
+        with patch.object(loop, 'time', lambda: fixed[0]), patch.object(loop, 'slow_callback_duration', 1):
             # The network remains local. Freeze only the clock read by the bucket.
             device = await self.device()
             await device.authenticate(self.store.issue())
@@ -648,7 +648,8 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
             async with asyncio.timeout(2):
                 self.assertEqual(await device.reader.read(), b'')
 
-        with patch.object(loop, 'time', lambda: monotonic() + offset[0]):
+        with (patch.object(loop, 'time', lambda: monotonic() + offset[0]),
+              patch.object(loop, 'slow_callback_duration', 60)):
             device = await self.device()
             await advance(10.1)
             await self.assert_error_and_eof(device, Error.TIMEOUT)
@@ -761,7 +762,7 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(2):
             while self.store.db.execute('SELECT count(*) FROM devices').fetchone()[0] == 0:
                 await asyncio.sleep(0)
-        device.writer.close()
+        device.writer.transport.abort()
         await device.writer.wait_closed()
         device = await self.device()
         await device.send(Kind.REGISTER, token)
