@@ -147,3 +147,17 @@ class ProtocolTests(TLSFixture):
                         await device.run()
                     await handlers[0]
                 writer.close()
+
+    async def test_PT21_custom_error_allows_128_utf8_bytes(self):
+        device = await self.device()
+        identifier = await device.authenticate(self.store.issue())
+        self.assertEqual(await self.app.admin(['mode', str(identifier), 'sleep']), '1')
+        self.assertEqual((await receive(device.reader))[0], Kind.COMMAND)
+        message = 'я' * 64
+        encoded = message.encode('utf-8')
+        payload = struct.pack('!IBBB', 1, 255, 1, len(encoded)) + encoded
+        await device.send(Kind.COMMAND_RESULT, payload)
+        async with asyncio.timeout(2):
+            while self.app.active[identifier].pending is not None:
+                await asyncio.sleep(0)
+        self.assertEqual(self.store.db.execute('SELECT outcome FROM commands').fetchone(), ('reported',))
