@@ -68,14 +68,39 @@ class ProtocolTests(TLSFixture):
     async def test_PT16_arbitrary_bytes_do_not_stop_listener(self):
         from random import Random
 
-        source = Random(16)
-        for size in (0, 1, 4, 16, 64):
+        loop = asyncio.get_running_loop()
+        prior = loop.get_exception_handler()
+        unhandled = []
+        loop.set_exception_handler(lambda _, context: unhandled.append(context))
+        try:
+            source = Random(16)
+            for size in (0, 1, 4, 16, 64):
+                device = await self.device()
+                device.writer.write(source.randbytes(size))
+                await device.writer.drain()
+                device.writer.close()
+                await device.writer.wait_closed()
             device = await self.device()
-            device.writer.write(source.randbytes(size))
-            device.writer.close()
-            await device.writer.wait_closed()
+            self.assertGreater(await device.authenticate(self.store.issue()), 0)
+            await asyncio.sleep(0)
+            self.assertFalse(unhandled)
+        finally:
+            loop.set_exception_handler(prior)
+
+    async def test_PT23_result_at_exact_deadline_is_late(self):
         device = await self.device()
-        self.assertGreater(await device.authenticate(self.store.issue()), 0)
+        identifier = await device.authenticate(self.store.issue())
+        self.assertEqual(await self.app.admin(['mode', str(identifier), 'sleep']), '1')
+        self.assertEqual((await receive(device.reader))[0], Kind.COMMAND)
+        session = self.app.active[identifier]
+        command_id, deadline, _ = session.pending
+        self.app.result(session, (command_id, 0, ['boundary']), deadline)
+        self.assertIsNone(session.pending)
+        self.assertEqual(self.store.db.execute(
+            'SELECT outcome, result, late FROM commands'
+        ).fetchone(), ('unknown', None, b'[0,["boundary"]]'))
+        self.assertEqual(await self.app.admin(['mode', str(identifier), 'normal']), '2')
+        self.assertEqual((await device.next({Kind.COMMAND}))[1][0], 2)
 
     async def test_PT22_PT23_PT24_command_lifecycle(self):
         device = await self.device()
