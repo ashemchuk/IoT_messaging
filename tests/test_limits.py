@@ -1,4 +1,5 @@
 import asyncio
+import socket
 import struct
 from unittest.mock import patch
 
@@ -83,42 +84,35 @@ class LimitsTests(TLSFixture):
         async def handler(reader, *_):
             await reader.read()
 
+        sources = [f'127.0.0.{index}' for index in range(2, 103)]
+        with socket.socket() as probe:
+            try:
+                probe.bind((sources[-1], 0))
+            except OSError as exc:
+                self.skipTest(f'distinct loopback source IPs unavailable: {exc}')
+
+        context = client_context(self.cert)
         for maximum, tls in ((10, False), (100, True)):
             with self.subTest(maximum=maximum):
                 transport = Transport(server_context(self.cert, self.key), handler)
-                accept = transport.accept
-                next_peer = iter(range(maximum + 1))
-
-                def accept_loopback(reader, writer):
-                    # Each real socket represents a different source IP for admission.
-                    # This host has only one usable IPv4 loopback address.
-                    peer = f'fixture-{next(next_peer)}'
-                    get_info = writer.get_extra_info
-
-                    def get_extra_info(name, default=None):
-                        return (peer, 1) if name == 'peername' else get_info(name, default)
-
-                    with patch.object(writer, 'get_extra_info', get_extra_info):
-                        accept(reader, writer)
-
-                transport.accept = accept_loopback
                 listener = await transport.start('127.0.0.1', 0)
                 port = listener.sockets[0].getsockname()[1]
                 writers = []
                 try:
                     async with asyncio.timeout(5):
-                        for _ in range(maximum):
-                            options = (dict(ssl=client_context(self.cert), server_hostname='localhost')
-                                       if tls else {})
-                            _, writer = await asyncio.open_connection('127.0.0.1', port, **options)
+                        for source in sources[:maximum]:
+                            options = dict(ssl=context, server_hostname='localhost') if tls else {}
+                            _, writer = await asyncio.open_connection(
+                                '127.0.0.1', port, local_addr=(source, 0), **options)
+                            self.assertEqual(writer.get_extra_info('sockname')[0], source)
                             writers.append(writer)
                         while len(transport.tasks) < maximum:
                             await asyncio.sleep(0)
-                        if tls:
-                            self.assertEqual(sum(transport.connections.values()), 100)
-                        else:
-                            self.assertEqual(transport.handshakes, 10)
-                        reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                        self.assertEqual(dict(transport.connections),
+                                         dict.fromkeys(sources[:maximum], 1))
+                        self.assertEqual(transport.handshakes, 0 if tls else maximum)
+                        reader, writer = await asyncio.open_connection(
+                            '127.0.0.1', port, local_addr=(sources[maximum], 0))
                         writers.append(writer)
                         self.assertEqual(await reader.read(), b'')
                         self.assertEqual(len(transport.tasks), maximum)
