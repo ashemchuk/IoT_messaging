@@ -114,6 +114,8 @@ class Store:
             raise IntegrityError('invalid token record') from None
 
     def device_mac(self, identifier, status, nonce, ciphertext):
+        if any(value is not None and not isinstance(value, bytes) for value in (nonce, ciphertext)):
+            raise IntegrityError('invalid device record')
         return self.mac(b'device\0', canonical(identifier, status, (nonce or b'').hex(),
                                                 (ciphertext or b'').hex()))
 

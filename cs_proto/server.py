@@ -31,8 +31,14 @@ async def console(app, stop):
     loop = asyncio.get_running_loop()
 
     def read():
-        for line in sys.stdin:
-            loop.call_soon_threadsafe(lines.put_nowait, line)
+        pending = b''
+        while data := os.read(sys.stdin.fileno(), 4096):
+            pending += data
+            while b'\n' in pending:
+                line, pending = pending.split(b'\n', 1)
+                loop.call_soon_threadsafe(lines.put_nowait, line.decode(errors='replace'))
+        if pending:
+            loop.call_soon_threadsafe(lines.put_nowait, pending.decode(errors='replace'))
         loop.call_soon_threadsafe(lines.put_nowait, None)
 
     threading.Thread(target=read, daemon=True).start()
