@@ -7,7 +7,7 @@ from tls_fixture import TLSFixture
 
 
 class TrustTests(TLSFixture):
-    async def test_TR2_TR4_TR5_TR6_TR7_TR8_TR11_TR15_recovery_lifecycle(self):
+    async def test_TR2_TR3_TR4_TR5_TR6_TR7_TR8_TR11_TR15_recovery_lifecycle(self):
         original = await self.device()
         identifier = await original.authenticate(self.store.issue())
         old = original.credentials.read_bytes()

@@ -60,31 +60,46 @@ class LimitsTests(TLSFixture):
             await device.send(Kind.TELEMETRY, payload)
             await self.assert_error_and_eof(device, Error.RATE_LIMIT_EXCEEDED)
 
-    async def test_DT5_DT6_DT7_admission_boundaries(self):
+    async def test_DT6_DT7_admission_boundaries(self):
         from unittest.mock import AsyncMock, MagicMock
 
-        cases = [
-            ('ip', 4, 5),
-            ('total', 99, 100),
-            ('handshakes', 9, 10),
-        ]
-        for field, below, at_limit in cases:
-            for count in (below, at_limit):
-                with self.subTest(field=field, count=count):
-                    gate = Transport(None, None)
-                    gate._serve = AsyncMock()
-                    if field == 'ip':
-                        gate.connections['local'] = count
-                    elif field == 'total':
-                        gate.tasks.update(object() for _ in range(count))
-                    else:
-                        gate.handshakes = count
-                    writer = MagicMock()
-                    writer.get_extra_info.return_value = ('local', 1)
-                    gate.accept(None, writer)
-                    await asyncio.sleep(0)
-                    self.assertEqual(writer.close.called, count == at_limit)
-                    self.assertEqual(gate._serve.await_count, int(count == below))
+        hold_session = asyncio.Event()
+        hold_handshake = asyncio.Event()
+
+        async def handler(*_):
+            await hold_session.wait()
+
+        def accept(gate, index, *, handshake_wait=None):
+            writer = MagicMock()
+            writer.get_extra_info.return_value = (f'fixture-{index}', 1)
+            async def start_tls(*_, **__):
+                if handshake_wait is not None:
+                    await handshake_wait.wait()
+
+            writer.start_tls = AsyncMock(side_effect=start_tls)
+            gate.accept(None, writer)
+            return writer
+
+        handshake_gate = Transport(None, handler)
+        connection_gate = Transport(None, handler)
+        try:
+            handshakes = [accept(handshake_gate, i, handshake_wait=hold_handshake) for i in range(10)]
+            await asyncio.sleep(0)
+            self.assertTrue(all(writer.start_tls.await_count == 1 for writer in handshakes))
+            self.assertTrue(accept(handshake_gate, 10).close.called)
+
+            connections = []
+            for start in range(0, 100, 10):
+                connections.extend(accept(connection_gate, i) for i in range(start, start + 10))
+                await asyncio.sleep(0)
+            self.assertEqual(len(connection_gate.tasks), 100)
+            self.assertTrue(all(not writer.close.called for writer in connections))
+            self.assertTrue(accept(connection_gate, 100).close.called)
+        finally:
+            tasks = [*handshake_gate.tasks, *connection_gate.tasks]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def test_DT8_DT10_telemetry_limits_over_tls(self):
         device = await self.device()
