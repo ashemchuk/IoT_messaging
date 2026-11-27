@@ -10,7 +10,7 @@ import tempfile
 import time
 
 from cs_proto.session import proof
-from cs_proto.wire import Error, FrameError, Kind, encode, pack_command, receive, validate
+from cs_proto.wire import FrameError, Kind, encode, pack_command, receive, validate
 
 
 def client_context(ca):
@@ -49,8 +49,6 @@ class Device:
             if exc.code is not None:
                 await self.send(Kind.ERROR, bytes([exc.code]))
             raise
-        if kind == Kind.ERROR and value == Error.INVALID_TELEMETRY:
-            return kind, value
         return kind, value
 
     async def expect(self, kind):
@@ -98,13 +96,17 @@ class Device:
         await self.send(Kind.TELEMETRY, payload)
 
     async def run(self):
+        loop = asyncio.get_running_loop()
         incoming = asyncio.create_task(self.next({Kind.PING, Kind.COMMAND, Kind.ERROR}))
         try:
             await self.report()
+            last_report = loop.time()
             while True:
-                done, _ = await asyncio.wait([incoming], timeout=self.interval)
+                remaining = max(0, last_report + self.interval - loop.time())
+                done, _ = await asyncio.wait([incoming], timeout=remaining)
                 if not done:
                     await self.report()
+                    last_report = loop.time()
                     continue
                 kind, value = incoming.result()
                 if kind == Kind.PING:

@@ -69,6 +69,8 @@ async def receive(reader, deadline=None, *, first=None, stage_timeout=False):
         try:
             async with asyncio.timeout_at(deadline):
                 first = await reader.readexactly(1)
+                if deadline is not None and loop.time() >= deadline:
+                    raise FrameError(None)
         except TimeoutError:
             raise FrameError(Error.TIMEOUT if stage_timeout else None) from None
     frame_deadline = loop.time() + 10

@@ -76,9 +76,11 @@ async def serve(store, config):
         try:
             await stop.wait()
         finally:
-            for task in tasks + list(transport.tasks):
+            listener.close()
+            tasks.extend(transport.tasks)
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, *transport.tasks, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def main():

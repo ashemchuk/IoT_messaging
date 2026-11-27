@@ -3,7 +3,9 @@
 import asyncio
 import hmac
 import secrets
+import sqlite3
 
+from cs_proto.store import IntegrityError
 from cs_proto.wire import Error, FrameError, Kind, encode, receive, validate
 
 
@@ -87,12 +89,12 @@ class Session:
                 self.pong = self.loop.time() + 10
                 continue
             kind, payload = await receive(self.reader, self.pong, first=first)
+            now = self.loop.time()
             allowed = {Kind.TELEMETRY, Kind.COMMAND_RESULT}
             if self.pong is not None:
                 allowed.add(Kind.PONG)
             value = validate(kind, payload, allowed, issued=self.issued)
             self.app.store.check_session(self.sid)
-            now = self.loop.time()
             self.tokens = min(20, self.tokens + (now - refill) * 10)
             refill = now
             if self.tokens < 1:
@@ -117,9 +119,6 @@ class Session:
             self.writer.close()
 
     async def run(self):
-        from cs_proto.store import IntegrityError
-        import sqlite3
-
         try:
             await self.authenticate()
             await self.exchange()
@@ -135,7 +134,9 @@ class Session:
             try:
                 self.app.store.audit('integrity_violation' if isinstance(exc, IntegrityError)
                                      else 'database_failure', self.ip, self.device)
-            finally:
+            except sqlite3.DatabaseError:
+                self.loop.call_exception_handler({'message': 'Could not write the security audit'})
+            if not self.writer.is_closing():
                 try:
                     await self.error(Error.INTERNAL_ERROR)
                 except (OSError, TimeoutError):

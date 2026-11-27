@@ -33,6 +33,7 @@ class Transport:
             writer.close()
             self.audit('connection_rejected', ip)
             return
+        writer.transport.pause_reading()
         self.connections[ip] += 1
         self.handshakes += 1
         deadline = asyncio.get_running_loop().time() + 10
