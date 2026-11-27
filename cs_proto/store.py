@@ -279,3 +279,44 @@ class Store:
     def audit(self, event, actor, device=None):
         with self.transaction():
             self._audit(event, actor, device)
+
+    def save_telemetry(self, sid, timestamp, metrics, quota):
+        with self.transaction():
+            device = self.check_session(sid)
+            known = {row[0] for row in self.db.execute(
+                'SELECT name FROM metric_names WHERE device=?', (device,)
+            )}
+            names = {name for name, _ in metrics}
+            count = self.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0]
+            if len(known | names) > 64 or count + len(metrics) > quota:
+                raise FrameError(Error.RESOURCE_LIMIT_EXCEEDED)
+            self.db.executemany('INSERT INTO metric_names VALUES (?, ?)',
+                                [(device, name) for name in names - known])
+            received = milliseconds()
+            self.db.executemany('INSERT INTO sensor_data VALUES (?, ?, ?, ?, ?, ?)',
+                                [(sid, device, str(timestamp), received, name, value)
+                                 for name, value in metrics])
+
+    def add_command(self, sid, identifier, opcode, args):
+        with self.transaction():
+            self.check_session(sid)
+            self.db.execute("INSERT INTO commands VALUES (?, ?, ?, ?, 'pending', NULL, NULL)",
+                            (sid, identifier, opcode, canonical(*args)))
+
+    def expire_command(self, sid, identifier):
+        self.db.execute("""UPDATE commands SET outcome='unknown'
+                           WHERE session=? AND id=? AND outcome='pending'""", (sid, identifier))
+
+    def save_result(self, sid, identifier, status, fields, timely):
+        with self.transaction():
+            self.check_session(sid)
+            result = canonical(status, fields)
+            if timely:
+                self.db.execute("""UPDATE commands SET outcome='reported', result=?
+                                   WHERE session=? AND id=? AND outcome='pending'""",
+                                (result, sid, identifier))
+            else:
+                self.expire_command(sid, identifier)
+                self.db.execute("""UPDATE commands SET late=?
+                                   WHERE session=? AND id=? AND outcome='unknown' AND late IS NULL""",
+                                (result, sid, identifier))
