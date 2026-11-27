@@ -94,8 +94,16 @@ class ProtocolTests(TLSFixture):
         self.assertEqual((await receive(device.reader))[0], Kind.COMMAND)
         session = self.app.active[identifier]
         command_id, deadline, _ = session.pending
-        self.app.result(session, (command_id, 0, ['boundary']), deadline)
-        self.assertIsNone(session.pending)
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        loop = asyncio.get_running_loop()
+        clock = SimpleNamespace(time=lambda: deadline, create_future=loop.create_future)
+        with patch.object(session, 'loop', clock):
+            async with asyncio.timeout(2):
+                await device.send(Kind.COMMAND_RESULT, pack_command(command_id, 0, ['boundary']))
+                while session.pending is not None:
+                    await asyncio.sleep(0)
         self.assertEqual(self.store.db.execute(
             'SELECT outcome, result, late FROM commands'
         ).fetchone(), ('unknown', None, b'[0,["boundary"]]'))
