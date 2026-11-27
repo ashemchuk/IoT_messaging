@@ -58,8 +58,8 @@ class Session:
         nonce = secrets.token_bytes(16)
         await self.send(Kind.CHALLENGE, nonce)
         _, value = await self.expect(Kind.AUTH)
-        self.app.check_login(self.ip)
         async with self.app.state_lock:
+            self.app.check_login(self.ip)
             key = await self.app.database(self.app.store.key_for, identifier)
             valid = hmac.compare_digest(value, proof(key or self.app.dummy_key, identifier, nonce))
             if not valid or key is None or identifier in self.app.active:
@@ -76,7 +76,7 @@ class Session:
 
     async def exchange(self):
         activity = self.loop.time()
-        refill = activity
+        self.refill = activity
         while True:
             deadline = self.pong if self.pong is not None else activity + 30
             try:
@@ -96,21 +96,27 @@ class Session:
             if self.pong is not None:
                 allowed.add(Kind.PONG)
             value = validate(kind, payload, allowed, issued=self.issued)
-            await self.app.database(self.app.store.check_session, self.sid)
-            self.tokens = min(20, self.tokens + (now - refill) * 10)
-            refill = now
-            if self.tokens < 1:
-                raise FrameError(Error.RATE_LIMIT_EXCEEDED)
-            self.tokens -= 1
-            if kind == Kind.PONG:
-                self.pong = None
-            elif kind == Kind.TELEMETRY:
-                if not await self.app.telemetry(self, value):
+            if kind == Kind.COMMAND_RESULT:
+                # Reserve ordering against the command timer before waiting for SQLite.
+                async with self.app.state_lock:
+                    await self.authorize_message(now)
+                    await self.app.result_locked(self, value, now)
+            else:
+                await self.authorize_message(now)
+                if kind == Kind.PONG:
+                    self.pong = None
+                elif not await self.app.telemetry(self, value):
                     await self.error(Error.INVALID_TELEMETRY)
                     continue
-            else:
-                await self.app.result(self, value, now)
             activity = now
+
+    async def authorize_message(self, now):
+        await self.app.database(self.app.store.check_session, self.sid)
+        self.tokens = min(20, self.tokens + (now - self.refill) * 10)
+        self.refill = now
+        if self.tokens < 1:
+            raise FrameError(Error.RATE_LIMIT_EXCEEDED)
+        self.tokens -= 1
 
     async def revoke(self):
         try:

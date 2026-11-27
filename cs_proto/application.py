@@ -152,16 +152,15 @@ class Application:
         session.pending = identifier, deadline, timer
         return str(identifier)
 
-    async def result(self, session, value, now):
-        async with self.state_lock:
-            identifier, status, fields = value
-            pending = session.pending
-            current = pending is not None and identifier == pending[0]
-            await self.database(self.store.save_result, session.sid, identifier, status, fields,
-                                current and now < pending[1])
-            if current:
-                pending[2].cancel()
-                session.pending = None
+    async def result_locked(self, session, value, now):
+        identifier, status, fields = value
+        pending = session.pending
+        current = pending is not None and identifier == pending[0]
+        await self.database(self.store.save_result, session.sid, identifier, status, fields,
+                            current and now < pending[1])
+        if current:
+            pending[2].cancel()
+            session.pending = None
 
     async def end_session(self, session):
         async with self.state_lock:
