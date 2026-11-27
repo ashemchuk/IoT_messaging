@@ -1,0 +1,281 @@
+"""SQLite transactions, protected credentials, and the security event chain."""
+
+from contextlib import contextmanager
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import secrets
+import sqlite3
+import stat
+import struct
+import time
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from cs_proto.wire import Error, FrameError
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS devices (
+    id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND 4294967295),
+    status TEXT NOT NULL CHECK(status IN ('ACTIVE','BLOCKED','REVOKED')),
+    nonce BLOB, ciphertext BLOB, mac BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nonces (nonce BLOB PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS tokens (
+    digest BLOB PRIMARY KEY, purpose INTEGER NOT NULL, expires INTEGER NOT NULL,
+    used INTEGER NOT NULL, device INTEGER NOT NULL, mac BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY, device INTEGER NOT NULL REFERENCES devices(id), ended INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_session ON sessions(device) WHERE ended IS NULL;
+CREATE TABLE IF NOT EXISTS sensor_data (
+    session INTEGER NOT NULL REFERENCES sessions(id), device INTEGER NOT NULL REFERENCES devices(id),
+    measured TEXT NOT NULL, received INTEGER NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS metric_names (
+    device INTEGER NOT NULL REFERENCES devices(id), name TEXT NOT NULL, PRIMARY KEY(device, name)
+);
+CREATE TABLE IF NOT EXISTS commands (
+    session INTEGER NOT NULL REFERENCES sessions(id), id INTEGER NOT NULL, opcode INTEGER NOT NULL,
+    args TEXT NOT NULL, outcome TEXT NOT NULL, result TEXT, late TEXT, PRIMARY KEY(session, id)
+);
+CREATE TABLE IF NOT EXISTS security_events (
+    id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, event TEXT NOT NULL,
+    actor TEXT NOT NULL, device INTEGER, digest BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS critical (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    revision INTEGER NOT NULL, digest BLOB NOT NULL, mac BLOB NOT NULL
+);
+"""
+
+
+class IntegrityError(Exception):
+    pass
+
+
+def milliseconds():
+    return time.time_ns() // 1_000_000
+
+
+def read_secret(filename):
+    path = Path(filename)
+    if stat.S_IMODE(path.stat().st_mode) & 0o077:
+        raise ValueError('secret file must have owner-only permissions')
+    key = path.read_bytes()
+    if len(key) != 32:
+        raise ValueError('secret file must contain exactly 32 bytes')
+    return key
+
+
+def canonical(*values):
+    return json.dumps(values, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+
+
+class Store:
+    def __init__(self, path, master, integrity):
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.execute('PRAGMA foreign_keys = ON')
+        self.db.execute('PRAGMA journal_mode = WAL')
+        self.db.executescript(SCHEMA)
+        self.cipher = AESGCM(master)
+        self.integrity = integrity
+        with self.transaction():
+            if self.db.execute('SELECT 1 FROM critical').fetchone() is None:
+                if self.db.execute('SELECT 1 FROM devices UNION SELECT 1 FROM tokens').fetchone():
+                    raise IntegrityError('missing critical revision')
+                self.seal(0)
+
+    @contextmanager
+    def transaction(self, *, write=True):
+        self.db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+        try:
+            yield
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def mac(self, domain, payload):
+        return hmac.digest(self.integrity, domain + payload, 'sha256')
+
+    def check_mac(self, received, expected):
+        if not isinstance(received, bytes) or not hmac.compare_digest(received, expected):
+            raise IntegrityError('record authentication failed')
+
+    def token_mac(self, digest, purpose, expires, used, device):
+        try:
+            return self.mac(b'token\0', digest + struct.pack('!BQBI', purpose, expires, used, device))
+        except (TypeError, struct.error):
+            raise IntegrityError('invalid token record') from None
+
+    def device_mac(self, identifier, status, nonce, ciphertext):
+        return self.mac(b'device\0', canonical(identifier, status, (nonce or b'').hex(),
+                                                (ciphertext or b'').hex()))
+
+    def device(self, identifier):
+        row = self.db.execute('SELECT status, nonce, ciphertext, mac FROM devices WHERE id=?',
+                              (identifier,)).fetchone()
+        if row is not None:
+            status, nonce, ciphertext, mac = row
+            self.check_mac(mac, self.device_mac(identifier, status, nonce, ciphertext))
+            return status, nonce, ciphertext
+
+    def key_for(self, identifier):
+        record = self.device(identifier)
+        if record is None or record[0] != 'ACTIVE':
+            return None
+        try:
+            return self.cipher.decrypt(record[1], record[2], struct.pack('!I', identifier))
+        except (InvalidTag, TypeError, ValueError):
+            raise IntegrityError('device credential failed authentication') from None
+
+    def snapshot(self):
+        digest = hashlib.sha256()
+        for table, order in [('devices', 'id'), ('tokens', 'digest'), ('nonces', 'nonce')]:
+            digest.update(table.encode('ascii') + b'\0')
+            for row in self.db.execute(f'SELECT * FROM {table} ORDER BY {order}'):
+                digest.update(canonical(*(value.hex() if isinstance(value, bytes) else value
+                                          for value in row)) + b'\n')
+        return digest.digest()
+
+    def seal(self, revision):
+        digest = self.snapshot()
+        signature = self.mac(b'critical\0', struct.pack('!Q', revision) + digest)
+        self.db.execute('INSERT OR REPLACE INTO critical VALUES (1, ?, ?, ?)',
+                        (revision, digest, signature))
+
+    def verify_critical(self):
+        row = self.db.execute('SELECT revision, digest, mac FROM critical').fetchone()
+        if row is None:
+            raise IntegrityError('missing critical revision')
+        revision, digest, signature = row
+        self.check_mac(signature, self.mac(b'critical\0', struct.pack('!Q', revision) + digest))
+        self.check_mac(digest, self.snapshot())
+        return revision, digest
+
+    def issue(self, device=0):
+        with self.transaction():
+            revision, _ = self.verify_critical()
+            if device:
+                record = self.device(device)
+                if record is None or record[0] != 'REVOKED':
+                    raise ValueError('recovery requires a revoked device')
+            token = secrets.token_bytes(16)
+            digest = hashlib.sha256(token).digest()
+            values = (digest, int(bool(device)), milliseconds() + 600_000, 0, device)
+            self.db.execute('INSERT INTO tokens VALUES (?, ?, ?, ?, ?, ?)',
+                            (*values, self.token_mac(*values)))
+            self.seal(revision + 1)
+            self._audit('token_issued', 'admin', device or None)
+        return token
+
+    def _consume(self, digest, purpose, expires, device):
+        self.db.execute('UPDATE tokens SET used=1, device=?, mac=? WHERE digest=?',
+                        (device, self.token_mac(digest, purpose, expires, 1, device), digest))
+
+    def register(self, token):
+        with self.transaction():
+            revision, _ = self.verify_critical()
+            digest = hashlib.sha256(token).digest()
+            row = self.db.execute('SELECT purpose, expires, used, device, mac FROM tokens WHERE digest=?',
+                                  (digest,)).fetchone()
+            if row is None:
+                return None
+            purpose, expires, used, device, signature = row
+            self.check_mac(signature, self.token_mac(digest, purpose, expires, used, device))
+            if used or milliseconds() >= expires:
+                return None
+            if purpose:
+                record = self.device(device)
+                if record is None or record[0] != 'REVOKED':
+                    return None
+            else:
+                device = self.db.execute('SELECT coalesce(max(id), 0) + 1 FROM devices').fetchone()[0]
+                if device > 0xFFFFFFFF:
+                    raise FrameError(Error.RESOURCE_LIMIT_EXCEEDED)
+            key = secrets.token_bytes(32)
+            nonce = secrets.token_bytes(12)
+            self.db.execute('INSERT INTO nonces VALUES (?)', (nonce,))
+            ciphertext = self.cipher.encrypt(nonce, key, struct.pack('!I', device))
+            mac = self.device_mac(device, 'ACTIVE', nonce, ciphertext)
+            self.db.execute("""INSERT INTO devices VALUES (?, 'ACTIVE', ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET status='ACTIVE', nonce=excluded.nonce,
+                ciphertext=excluded.ciphertext, mac=excluded.mac""", (device, nonce, ciphertext, mac))
+            self._consume(digest, purpose, expires, device)
+            if purpose:
+                for other, end in self.db.execute(
+                    'SELECT digest, expires FROM tokens WHERE purpose=1 AND device=? AND used=0',
+                    (device,),
+                ).fetchall():
+                    self._consume(other, 1, end, device)
+            self.seal(revision + 1)
+            self._audit('recovered' if purpose else 'registered', 'device', device)
+        return device, key
+
+    def change_status(self, device, status):
+        with self.transaction():
+            revision, _ = self.verify_critical()
+            record = self.device(device)
+            transitions = {'ACTIVE': {'BLOCKED', 'REVOKED'}, 'BLOCKED': {'ACTIVE', 'REVOKED'}}
+            if record is None or status not in transitions.get(record[0], set()):
+                raise ValueError('invalid trust transition')
+            _, nonce, ciphertext = record
+            if status == 'REVOKED':
+                nonce = ciphertext = None
+            self.db.execute('UPDATE devices SET status=?, nonce=?, ciphertext=?, mac=? WHERE id=?',
+                            (status, nonce, ciphertext,
+                             self.device_mac(device, status, nonce, ciphertext), device))
+            if status != 'ACTIVE':
+                for (sid,) in self.db.execute(
+                    'SELECT id FROM sessions WHERE device=? AND ended IS NULL', (device,)
+                ).fetchall():
+                    self._end(sid)
+            self.seal(revision + 1)
+            self._audit(status.lower(), 'admin', device)
+
+    def open_session(self, device):
+        with self.transaction():
+            if self.key_for(device) is None:
+                raise FrameError(Error.AUTHENTICATION_FAILED)
+            return self.db.execute('INSERT INTO sessions(device) VALUES (?)', (device,)).lastrowid
+
+    def check_session(self, sid):
+        row = self.db.execute('SELECT device FROM sessions WHERE id=? AND ended IS NULL',
+                              (sid,)).fetchone()
+        if row is None:
+            raise FrameError(Error.ACCESS_REVOKED)
+        record = self.device(row[0])
+        if record is None or record[0] != 'ACTIVE':
+            raise FrameError(Error.ACCESS_REVOKED)
+        return row[0]
+
+    def _end(self, sid):
+        self.db.execute('UPDATE sessions SET ended=? WHERE id=? AND ended IS NULL', (milliseconds(), sid))
+        self.db.execute("UPDATE commands SET outcome='unknown' WHERE session=? AND outcome='pending'",
+                        (sid,))
+
+    def end_session(self, sid):
+        with self.transaction():
+            self._end(sid)
+
+    def reset_sessions(self):
+        with self.transaction():
+            for (sid,) in self.db.execute('SELECT id FROM sessions WHERE ended IS NULL').fetchall():
+                self._end(sid)
+
+    def _audit(self, event, actor, device):
+        last = self.db.execute('SELECT id, digest FROM security_events ORDER BY id DESC LIMIT 1').fetchone()
+        identifier, previous = last or (0, bytes(32))
+        timestamp = milliseconds()
+        fields = (identifier + 1, timestamp, event, actor, device)
+        digest = hashlib.sha256(previous + canonical(*fields)).digest()
+        self.db.execute('INSERT INTO security_events VALUES (?, ?, ?, ?, ?, ?)', (*fields, digest))
+
+    def audit(self, event, actor, device=None):
+        with self.transaction():
+            self._audit(event, actor, device)
