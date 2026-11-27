@@ -100,6 +100,7 @@ class ConfidentialityTests(TLSFixture):
                     if b'permission' in message.lower() or b'not permitted' in message.lower():
                         self.skipTest('OS denied loopback packet capture')
                 device = await self.device()
+                client_port = device.writer.get_extra_info('sockname')[1]
                 token = self.store.issue()
                 identifier = await device.authenticate(token)
                 marker = b'PRIVATE_CAPTURE_VALUE'
@@ -129,9 +130,13 @@ class ConfidentialityTests(TLSFixture):
         if tshark:
             analyzer = await asyncio.create_subprocess_exec(
                 tshark, '-r', str(capture), '-d', f'tcp.port=={self.port},tls',
-                '-Y', 'tls.record.content_type == 23', '-T', 'fields', '-e', 'frame.number',
+                '-Y', 'tls.record.content_type == 23', '-T', 'fields', '-e', 'tcp.srcport',
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             records, error = await asyncio.wait_for(analyzer.communicate(), 5)
             self.assertEqual(analyzer.returncode, 0, error.decode())
-            self.assertTrue(records.strip(), 'Wireshark found no TLS application records')
+            self.assertEqual(
+                {int(port) for port in records.splitlines()},
+                {self.port, client_port},
+                'Wireshark must find TLS application records in both directions',
+            )
