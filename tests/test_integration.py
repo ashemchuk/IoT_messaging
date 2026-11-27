@@ -508,3 +508,128 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
                         await device.run()
                     await handlers[0]
                 writer.close()
+
+    async def test_DT1_DT2_ip_gate_preserves_live_session(self):
+        live = await self.device()
+        identifier = await live.authenticate(self.store.issue())
+        now = [100]
+        with patch.object(self.app.admission, 'clock', lambda: now[0]):
+            for registration, limit in [(True, 5), (False, 10)]:
+                waiting = await self.device()
+                for attempt in range(limit + 1):
+                    device = await self.device()
+                    if registration:
+                        await device.send(Kind.REGISTER, bytes(16))
+                        code = Error.REGISTRATION_FAILED
+                    else:
+                        await device.send(Kind.HELLO, identifier.to_bytes(4, 'big'))
+                        self.assertEqual((await receive(device.reader))[0], Kind.CHALLENGE)
+                        await device.send(Kind.AUTH, bytes(32))
+                        code = Error.AUTHENTICATION_FAILED
+                    await self.assert_error_and_eof(
+                        device, code if attempt < limit else Error.RATE_LIMIT_EXCEEDED)
+                await waiting.send(Kind.HELLO, identifier.to_bytes(4, 'big'))
+                await self.assert_error_and_eof(waiting, Error.RATE_LIMIT_EXCEEDED)
+                now[0] += 59
+                with self.assertRaises(OSError):
+                    await self.device()
+                await live.report()
+                now[0] += 1
+                unblocked = await self.device()
+                unblocked.writer.close()
+        self.assertIn(identifier, self.app.active)
+
+    async def test_DT4_token_bucket_and_refill(self):
+        loop = asyncio.get_running_loop()
+        actual = loop.time
+        fixed = [actual()]
+        with patch.object(loop, 'time', lambda: fixed[0]):
+            # The network remains local. Freeze only the clock read by the bucket.
+            device = await self.device()
+            await device.authenticate(self.store.issue())
+            payload = struct.pack('!QBBB', 0, 1, 8, 3) + b'humidity101'
+            for _ in range(20):
+                await device.send(Kind.TELEMETRY, payload)
+                self.assertEqual(await receive(device.reader),
+                                 (Kind.ERROR, bytes([Error.INVALID_TELEMETRY])))
+            fixed[0] += 0.101
+            await device.send(Kind.TELEMETRY, payload)
+            self.assertEqual(await receive(device.reader),
+                             (Kind.ERROR, bytes([Error.INVALID_TELEMETRY])))
+            await device.send(Kind.TELEMETRY, payload)
+            await self.assert_error_and_eof(device, Error.RATE_LIMIT_EXCEEDED)
+
+    async def test_DT5_DT6_DT7_admission_boundaries(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        cases = [
+            ('ip', 4, 5),
+            ('total', 99, 100),
+            ('handshakes', 9, 10),
+        ]
+        for field, below, at_limit in cases:
+            for count in (below, at_limit):
+                with self.subTest(field=field, count=count):
+                    gate = Transport(None, None)
+                    gate._serve = AsyncMock()
+                    if field == 'ip':
+                        gate.connections['local'] = count
+                    elif field == 'total':
+                        gate.tasks.update(object() for _ in range(count))
+                    else:
+                        gate.handshakes = count
+                    writer = MagicMock()
+                    writer.get_extra_info.return_value = ('local', 1)
+                    gate.accept(None, writer)
+                    await asyncio.sleep(0)
+                    self.assertEqual(writer.close.called, count == at_limit)
+                    self.assertEqual(gate._serve.await_count, int(count == below))
+
+    async def test_DT8_DT10_telemetry_limits_over_tls(self):
+        device = await self.device()
+        identifier = await device.authenticate(self.store.issue())
+        self.app.quota = 64
+
+        async def send(device, names):
+            fields = b''.join(bytes([len(name), 1]) + name + b'1' for name in names)
+            await device.send(Kind.TELEMETRY, struct.pack('!QB', 0, len(names)) + fields)
+
+        for offset in (0, 32):
+            await send(device, [f'm{i}'.encode() for i in range(offset, offset + 32)])
+        await send(device, [b'm0'])
+        await self.assert_error_and_eof(device, Error.RESOURCE_LIMIT_EXCEEDED)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 64)
+        self.assertIsNotNone(self.store.db.execute(
+            "SELECT 1 FROM security_events WHERE event='RESOURCE_LIMIT_EXCEEDED'").fetchone())
+        self.app.quota = 100
+        device = await self.device()
+        self.assertEqual(await device.authenticate(), identifier)
+        await send(device, [b'm0', b'new_name'])
+        await self.assert_error_and_eof(device, Error.RESOURCE_LIMIT_EXCEEDED)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 64)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM metric_names').fetchone()[0], 64)
+
+    async def test_DT9_queue_accepts_final_slot(self):
+        from types import SimpleNamespace
+
+        app = Application(self.store, queue_size=1)
+        identifier, _ = self.store.register(self.store.issue())
+        sid = self.store.open_session(identifier)
+        session = SimpleNamespace(loop=asyncio.get_running_loop(), sid=sid)
+        value = (0, [('x', '1')])
+        first = asyncio.create_task(app.telemetry(session, value))
+        await asyncio.sleep(0)
+        try:
+            self.assertEqual(app.queue.qsize(), 1)
+            with self.assertRaises(FrameError) as error:
+                await app.telemetry(session, value)
+            self.assertEqual(error.exception.code, Error.RESOURCE_LIMIT_EXCEEDED)
+            worker = asyncio.create_task(app.work())
+            try:
+                self.assertTrue(await asyncio.wait_for(first, 2))
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+        finally:
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
