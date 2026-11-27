@@ -633,3 +633,59 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
         finally:
             first.cancel()
             await asyncio.gather(first, return_exceptions=True)
+
+    async def test_DT3_DT11_DT12_DT13_DT14_deadlines(self):
+        loop = asyncio.get_running_loop()
+        monotonic = loop.time
+        offset = [0]
+
+        async def advance(seconds):
+            await asyncio.sleep(0.02)
+            offset[0] += seconds
+            await asyncio.sleep(0.02)
+
+        async def silent(device):
+            async with asyncio.timeout(2):
+                self.assertEqual(await device.reader.read(), b'')
+
+        with patch.object(loop, 'time', lambda: monotonic() + offset[0]):
+            device = await self.device()
+            await advance(10.1)
+            await self.assert_error_and_eof(device, Error.TIMEOUT)
+
+            device = await self.device()
+            await device.send(Kind.REGISTER, self.store.issue())
+            self.assertEqual((await receive(device.reader))[0], Kind.REGISTER_OK)
+            await advance(10.1)
+            await self.assert_error_and_eof(device, Error.TIMEOUT)
+
+            device = await self.device()
+            device.writer.write(b'\x01')
+            await advance(5)
+            device.writer.write(b'\x20')
+            await advance(5.1)
+            await silent(device)
+
+            device = await self.device()
+            await device.authenticate(self.store.issue())
+            device.writer.write(b'\x01')
+            await advance(5)
+            device.writer.write(b'\x30')
+            await advance(5.1)
+            await silent(device)
+
+            device = await self.device()
+            await device.authenticate(self.store.issue())
+            await advance(30.1)
+            self.assertEqual(await receive(device.reader), (Kind.PING, b''))
+            await device.report()
+            await advance(10.1)
+            await silent(device)
+
+            reader, writer = await asyncio.open_connection('127.0.0.1', self.port)
+            try:
+                await advance(10.1)
+                async with asyncio.timeout(2):
+                    self.assertEqual(await reader.read(), b'')
+            finally:
+                writer.close()
