@@ -1,0 +1,116 @@
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from cs_proto.store import IntegrityError, Store, canonical
+from cs_proto.verifier import examine
+
+
+class IntegrityTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / 'iot.sqlite'
+        self.integrity = secrets.token_bytes(32)
+        self.store = Store(self.path, secrets.token_bytes(32), self.integrity)
+        self.addCleanup(self.store.db.close)
+
+    def test_IT5_unsigned_token_is_rejected(self):
+        token = secrets.token_bytes(16)
+        before = self.store.db.total_changes
+        self.store.db.execute('INSERT INTO tokens VALUES (?, 0, ?, 0, 0, ?)',
+                              (hashlib.sha256(token).digest(), 2**62, bytes(32)))
+        with self.assertRaises(IntegrityError):
+            self.store.register(token)
+        self.assertEqual(self.store.db.total_changes, before + 1)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM devices').fetchone()[0], 0)
+
+    def test_IT6_IT7_device_ciphertext_and_id_binding(self):
+        first, _ = self.store.register(self.store.issue())
+        second, _ = self.store.register(self.store.issue())
+        _, nonce, ciphertext = self.store.device(first)
+        damaged = bytes([ciphertext[0] ^ 1]) + ciphertext[1:]
+        for target, value in ((first, damaged), (second, ciphertext)):
+            with self.subTest(device=target):
+                # Authenticate the fixture metadata to exercise the AEAD layer independently.
+                mac = self.store.device_mac(target, 'ACTIVE', nonce, value)
+                self.store.db.execute('UPDATE devices SET nonce=?, ciphertext=?, mac=? WHERE id=?',
+                                      (nonce, value, mac, target))
+                with self.assertRaisesRegex(IntegrityError, 'device credential failed authentication'):
+                    self.store.key_for(target)
+
+    def test_IT11_confirmed_checkpoint_independently_binds_audit(self):
+        self.store.issue()
+        self.store.audit('additional_event', 'tester')
+        committed = examine(self.path, self.integrity, None)
+        rows = self.store.db.execute(
+            'SELECT id, timestamp, event, actor, device FROM security_events ORDER BY id'
+        ).fetchall()
+        digest = bytes(32)
+        for identifier, timestamp, _, actor, device in rows:
+            event = 'different_fixture'
+            digest = hashlib.sha256(digest + canonical(identifier, timestamp, event, actor, device)).digest()
+            self.store.db.execute('UPDATE security_events SET event=?, digest=? WHERE id=?',
+                                  (event, digest, identifier))
+        self.assertNotEqual(examine(self.path, self.integrity, None)['audit'], committed['audit'])
+        with self.assertRaisesRegex(IntegrityError, 'confirmed audit prefix changed'):
+            examine(self.path, self.integrity, committed)
+
+    def test_IT14_all_token_fields_are_authenticated(self):
+        token = self.store.issue()
+        digest = hashlib.sha256(token).digest()
+        changes = (
+            'purpose=1', 'expires=expires+1', 'used=1', 'device=1',
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                original = self.store.db.execute(
+                    'SELECT purpose, expires, used, device FROM tokens WHERE digest=?', (digest,)
+                ).fetchone()
+                try:
+                    self.store.db.execute(f'UPDATE tokens SET {change} WHERE digest=?', (digest,))
+                    with self.assertRaises(IntegrityError):
+                        self.store.register(token)
+                finally:
+                    self.store.db.execute(
+                        'UPDATE tokens SET purpose=?, expires=?, used=?, device=? WHERE digest=?',
+                        (*original, digest),
+                    )
+        self.assertIsNotNone(self.store.register(token))
+
+
+@unittest.skipUnless(os.geteuid() == 0, 'requires a privileged fixture with a separate OS account')
+class PermissionsTests(unittest.TestCase):
+    def test_IT12_IT13_CT5_independent_accounts(self):
+        import pwd
+
+        try:
+            account = pwd.getpwnam('nobody')
+        except KeyError:
+            account = pwd.getpwnam('_nobody')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            control = root / 'control'
+            control.mkdir(mode=0o755)
+            for name, mode, operation in (
+                ('manifest.json', 0o644, 'ab'), ('checkpoint.json', 0o644, 'ab'),
+                ('master.key', 0o600, 'rb'),
+            ):
+                with self.subTest(name=name):
+                    fixture = control / name
+                    fixture.write_bytes(b'fixture')
+                    fixture.chmod(mode)
+                    result = subprocess.run(
+                        [sys.executable, '-c', 'import sys; open(sys.argv[1], sys.argv[2]).close()',
+                         str(fixture), operation],
+                        user=account.pw_uid, group=account.pw_gid, extra_groups=(),
+                        capture_output=True, check=False, timeout=5,
+                    )
+                    self.assertIn(b'PermissionError', result.stderr)
+                    self.assertEqual(fixture.read_bytes(), b'fixture')
