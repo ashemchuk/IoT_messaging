@@ -3,8 +3,9 @@ import secrets
 import sys
 from unittest.mock import patch
 
-from cs_proto.application import Application
+from cs_proto.client import Device, client_context
 from cs_proto.store import Store
+from cs_proto.transport import Transport
 
 from tls_fixture import TLSFixture
 
@@ -16,7 +17,7 @@ class RuntimeIntegrityTests(TLSFixture):
         from types import SimpleNamespace
 
         from cs_proto import verifier
-        from cs_proto.server import monitor
+        from cs_proto.server import serve
 
         directory = self.path / 'watch'
         directory.mkdir()
@@ -40,16 +41,48 @@ class RuntimeIntegrityTests(TLSFixture):
 
         args = ['verifier', 'verify', str(manifest), str(checkpoint), str(database),
                 str(integrity), '--watch']
-        with patch.object(sys, 'argv', args), patch.object(verifier, 'time', SimpleNamespace(sleep=tick)):
-            with self.assertRaisesRegex(SystemExit, 'protected file mismatch'):
-                verifier.main()
-        self.assertEqual(sleeps, [60])
-        self.assertTrue(checkpoint.with_suffix('.failed').exists())
-        stop = asyncio.Event()
+        verifier.check(manifest, checkpoint, database, key)
+        started = asyncio.get_running_loop().create_future()
+        original_start = Transport.start
+
+        async def start(transport, host, port):
+            listener = await original_start(transport, host, port)
+            started.set_result(listener.sockets[0].getsockname()[1])
+            return listener
+
+        async def console(*_):
+            await asyncio.Event().wait()
+
         stderr = StringIO()
-        with redirect_stderr(stderr):
-            await asyncio.wait_for(monitor(Application(store), {'checkpoint': str(checkpoint)}, stop), 2)
-        self.assertTrue(stop.is_set())
+        with (redirect_stderr(stderr), patch.object(Transport, 'start', start),
+              patch('cs_proto.server.console', console)):
+            server = asyncio.create_task(serve(store, {
+                'port': 0, 'cert': self.cert, 'tls_key': self.key, 'checkpoint': str(checkpoint),
+            }))
+            try:
+                async with asyncio.timeout(5):
+                    port = await started
+                    reader, writer = await asyncio.open_connection(
+                        '127.0.0.1', port, ssl=client_context(self.cert), server_hostname='localhost')
+                    self.writers.append(writer)
+                    device = Device(reader, writer, directory / 'device.bin')
+                    await device.authenticate(store.issue())
+                    await device.report()
+                    while not store.db.execute('SELECT 1 FROM sensor_data LIMIT 1').fetchone():
+                        await asyncio.sleep(0)
+                    with (patch.object(sys, 'argv', args),
+                          patch.object(verifier, 'time', SimpleNamespace(sleep=tick))):
+                        with self.assertRaisesRegex(SystemExit, 'protected file mismatch'):
+                            verifier.main()
+                    self.assertEqual(sleeps, [60])
+                    self.assertTrue(checkpoint.with_suffix('.failed').exists())
+                    self.assertEqual(await reader.read(), b'')
+                    await server
+                    with self.assertRaises(ConnectionRefusedError):
+                        await asyncio.open_connection('127.0.0.1', port)
+            finally:
+                server.cancel()
+                await asyncio.gather(server, return_exceptions=True)
         self.assertIn('Integrity check failed', stderr.getvalue())
         self.assertEqual(store.db.execute(
             'SELECT event FROM security_events ORDER BY id DESC LIMIT 1'
