@@ -76,3 +76,62 @@ class ConfidentialityTests(TLSFixture):
         for secret in (token, key):
             self.assertNotIn(repr(secret)[2:-1].encode(), journal)
             self.assertNotIn(secret.hex().encode(), journal)
+
+    async def test_CT1_loopback_packet_capture(self):
+        import shutil
+        import signal
+        import sys
+
+        tcpdump = shutil.which('tcpdump')
+        if tcpdump is None:
+            self.skipTest('tcpdump is required for loopback packet capture')
+        interface = 'lo0' if sys.platform == 'darwin' else 'lo'
+        capture = self.path / 'telemetry.pcap'
+        process = await asyncio.create_subprocess_exec(
+            tcpdump, '-U', '-n', '-i', interface, '-s', '0', '-w', str(capture),
+            'tcp', 'port', str(self.port), stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        async with asyncio.timeout(5):
+            try:
+                while b'listening on' not in (message := await process.stderr.readline()):
+                    if not message:
+                        self.fail('tcpdump did not start')
+                    if b'permission' in message.lower() or b'not permitted' in message.lower():
+                        self.skipTest('OS denied loopback packet capture')
+                device = await self.device()
+                token = self.store.issue()
+                identifier = await device.authenticate(token)
+                marker = b'PRIVATE_CAPTURE_VALUE'
+                payload = struct.pack('!QBBB', 0, 1, 1, len(marker)) + b'x' + marker
+                await device.send(Kind.TELEMETRY, payload)
+                while not self.store.db.execute('SELECT 1 FROM sensor_data LIMIT 1').fetchone():
+                    await asyncio.sleep(0)
+                device.writer.close()
+                await device.writer.wait_closed()
+            finally:
+                if process.returncode is None:
+                    process.send_signal(signal.SIGINT)
+                await process.communicate()
+
+        decoder = await asyncio.create_subprocess_exec(
+            tcpdump, '-nn', '-r', str(capture),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        packets, error = await asyncio.wait_for(decoder.communicate(), 3)
+        self.assertEqual(decoder.returncode, 0, error.decode())
+        self.assertIn(f'.{self.port}'.encode(), packets)
+        raw = capture.read_bytes()
+        for secret in (token, self.store.key_for(identifier), marker):
+            self.assertNotIn(secret, raw)
+
+        tshark = shutil.which('tshark')
+        if tshark:
+            analyzer = await asyncio.create_subprocess_exec(
+                tshark, '-r', str(capture), '-d', f'tcp.port=={self.port},tls',
+                '-Y', 'tls.record.content_type == 23', '-T', 'fields', '-e', 'frame.number',
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            records, error = await asyncio.wait_for(analyzer.communicate(), 5)
+            self.assertEqual(analyzer.returncode, 0, error.decode())
+            self.assertTrue(records.strip(), 'Wireshark found no TLS application records')
