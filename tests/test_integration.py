@@ -905,3 +905,30 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
         for secret in (token, key):
             self.assertNotIn(repr(secret)[2:-1].encode(), journal)
             self.assertNotIn(secret.hex().encode(), journal)
+
+    async def test_DT5_fifth_live_connection_is_admitted(self):
+        devices = [await self.device() for _ in range(5)]
+        with self.assertRaises(OSError):
+            await self.device()
+        await devices[-1].send(Kind.REGISTER, bytes(16))
+        await self.assert_error_and_eof(devices[-1], Error.REGISTRATION_FAILED)
+
+    async def test_DT9_queue_overflow_errors_and_closes_connection(self):
+        first = await self.device(filename='first.bin')
+        second = await self.device(filename='second.bin')
+        identifier = await first.authenticate(self.store.issue())
+        await second.authenticate(self.store.issue())
+        self.worker.cancel()
+        await asyncio.gather(self.worker, return_exceptions=True)
+        self.app.queue = asyncio.Queue(maxsize=1)
+        await first.report()
+        async with asyncio.timeout(2):
+            while not self.app.queue.full():
+                await asyncio.sleep(0)
+        await second.report()
+        await self.assert_error_and_eof(second, Error.RESOURCE_LIMIT_EXCEEDED)
+        self.worker = asyncio.create_task(self.app.work())
+        await asyncio.wait_for(self.app.queue.join(), 2)
+        self.assertEqual(self.store.db.execute(
+            'SELECT DISTINCT device FROM sensor_data'
+        ).fetchall(), [(identifier,)])
