@@ -18,7 +18,7 @@ from cs_proto.session import proof
 from cs_proto.store import IntegrityError, Store
 from cs_proto.transport import Transport, server_context
 from cs_proto.verifier import examine
-from cs_proto.wire import Error, FrameError, Kind, encode, receive
+from cs_proto.wire import Error, FrameError, Kind, encode, pack_command, receive
 
 
 class DatabaseTests(unittest.TestCase):
@@ -426,3 +426,85 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await receive(device.reader))[0], Kind.COMMAND)
                 await device.send(kind, payload)
                 await self.assert_error_and_eof(device, code)
+
+    async def test_PT16_arbitrary_bytes_do_not_stop_listener(self):
+        from random import Random
+
+        source = Random(16)
+        for size in (0, 1, 4, 16, 64):
+            device = await self.device()
+            device.writer.write(source.randbytes(size))
+            device.writer.close()
+            await device.writer.wait_closed()
+        device = await self.device()
+        self.assertGreater(await device.authenticate(self.store.issue()), 0)
+
+    async def test_PT22_PT23_PT24_command_lifecycle(self):
+        device = await self.device()
+        identifier = await device.authenticate(self.store.issue())
+        app = self.app
+        self.assertEqual(await app.admin(['mode', str(identifier), 'sleep']), '1')
+        self.assertEqual(await app.admin(['mode', str(identifier), 'normal']), 'BUSY')
+        self.assertEqual((await device.next({Kind.COMMAND}))[1][0], 1)
+        self.assertEqual(app.active[identifier].issued, 1)
+        await asyncio.sleep(10.05)
+        self.assertEqual(await app.admin(['mode', str(identifier), 'normal']), '2')
+        self.assertEqual((await device.next({Kind.COMMAND}))[1][0], 2)
+        await device.send(Kind.COMMAND_RESULT, pack_command(1, 0, ['late']))
+        await device.send(Kind.COMMAND_RESULT, pack_command(1, 0, ['duplicate']))
+        await device.report()
+        await asyncio.sleep(0.05)
+        self.assertEqual(app.active[identifier].pending[0], 2)
+        await device.send(Kind.COMMAND_RESULT, pack_command(2, 0))
+        await device.send(Kind.COMMAND_RESULT, pack_command(2, 3))
+        await device.report()
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.store.db.execute(
+            'SELECT id, outcome, result, late FROM commands ORDER BY id'
+        ).fetchall(), [(1, 'unknown', None, b'[0,["late"]]'),
+                       (2, 'reported', b'[0,[]]', None)])
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 6)
+
+    async def test_PT25_client_order_and_heartbeat(self):
+        async def endpoint(reader, writer, token):
+            try:
+                kind, payload = await receive(reader)
+                if token is not None:
+                    self.assertEqual((kind, payload), (Kind.REGISTER, token))
+                    writer.write(encode(Kind.REGISTER_OK, credentials))
+                    kind, payload = await receive(reader)
+                    self.assertEqual(path.read_bytes(), credentials)
+                self.assertEqual((kind, payload), (Kind.HELLO, credentials[:4]))
+                writer.write(encode(Kind.CHALLENGE, nonce))
+                self.assertEqual(await receive(reader), (Kind.AUTH, proof(credentials[4:], 1, nonce)))
+                self.assertFalse(reader._buffer)
+                writer.write(encode(Kind.AUTH_OK))
+                self.assertEqual((await receive(reader))[0], Kind.TELEMETRY)
+                writer.write(encode(Kind.COMMAND, pack_command(1, 2, ['sleep'])))
+                self.assertEqual(await receive(reader), (Kind.COMMAND_RESULT, pack_command(1, 0)))
+                writer.write(encode(Kind.PING))
+                self.assertEqual(await receive(reader), (Kind.PONG, b''))
+            finally:
+                writer.close()
+
+        path = self.path / 'ordering.bin'
+        credentials = (1).to_bytes(4, 'big') + secrets.token_bytes(32)
+        nonce = secrets.token_bytes(16)
+        for token in (secrets.token_bytes(16), None):
+            handlers = []
+
+            def accept(reader, writer):
+                handlers.append(asyncio.create_task(endpoint(reader, writer, token)))
+
+            listener = await asyncio.start_server(accept, '127.0.0.1', 0)
+            async with listener:
+                reader, writer = await asyncio.open_connection(
+                    '127.0.0.1', listener.sockets[0].getsockname()[1])
+                self.writers.append(writer)
+                device = Device(reader, writer, path)
+                async with asyncio.timeout(3):
+                    await device.authenticate(token)
+                    with self.assertRaises(asyncio.IncompleteReadError):
+                        await device.run()
+                    await handlers[0]
+                writer.close()
