@@ -371,3 +371,58 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual((await receive(second.reader))[1], nonce)
         await second.send(Kind.AUTH, previous)
         await self.assert_error_and_eof(second, Error.AUTHENTICATION_FAILED)
+
+    async def test_PT1_PT2_PT4_PT6_PT17_PT18_invalid_first_frame(self):
+        for kind, payload, code in [
+            (Kind.TELEMETRY, struct.pack('!QBBB', 0, 1, 1, 1) + b'x1', Error.INVALID_STATE),
+            (Kind.COMMAND, struct.pack('!IBB', 1, 1, 0), Error.INVALID_DIRECTION),
+            (Kind.AUTH, bytes(32), Error.INVALID_STATE),
+            (0xFF, b'', Error.UNKNOWN_TYPE),
+            (Kind.HELLO, b'', Error.INVALID_LENGTH),
+            (Kind.COMMAND, b'', Error.INVALID_DIRECTION),
+            (Kind.TELEMETRY, b'', Error.INVALID_STATE),
+        ]:
+            with self.subTest(kind=kind, payload=payload):
+                device = await self.device()
+                await device.send(kind, payload)
+                await self.assert_error_and_eof(device, code)
+
+    async def test_PT5_PT7_PT11_silent_close(self):
+        for frame in (bytes.fromhex('02200000'), bytes.fromhex('01300401'),
+                      encode(Kind.ERROR, b'\x10'), encode(Kind.ERROR)):
+            with self.subTest(frame=frame):
+                device = await self.device()
+                device.writer.write(frame)
+                async with asyncio.timeout(2):
+                    self.assertEqual(await device.reader.read(), b'')
+
+    async def test_PT3_PT8_PT9_PT10_PT12_PT13_PT21_active_validation(self):
+        metric = struct.pack('!QB', 0, 1)
+        result = struct.pack('!I', 1)
+        cases = [
+            (Kind.REGISTER, bytes(16), Error.INVALID_STATE),
+            (Kind.TELEMETRY, metric + b'\x02\x02x1', Error.INVALID_PAYLOAD),
+            (Kind.TELEMETRY, struct.pack('!QB', 0, 33) + b'\x01\x01x1', Error.INVALID_PAYLOAD),
+            (Kind.TELEMETRY, metric + b'\x01\x01x1X', Error.INVALID_PAYLOAD),
+            (Kind.PONG, b'', Error.INVALID_STATE),
+            (Kind.COMMAND_RESULT, struct.pack('!IBB', 2, 0, 0), Error.INVALID_STATE),
+            (Kind.TELEMETRY, metric + b'\x01\x01!1', Error.INVALID_PAYLOAD),
+            (Kind.TELEMETRY, metric + b'\x01\x01x\xff', Error.INVALID_PAYLOAD),
+            (Kind.COMMAND_RESULT, result + b'\x00\x11', Error.INVALID_PAYLOAD),
+            (Kind.COMMAND_RESULT, result + b'\x00\x01\x01\xff', Error.INVALID_PAYLOAD),
+            (Kind.COMMAND_RESULT, result + b'\xff\x01\x01\xff', Error.INVALID_PAYLOAD),
+            (Kind.COMMAND_RESULT, result + bytes([255, 1, 130]) + 'я'.encode() * 65,
+             Error.INVALID_PAYLOAD),
+        ]
+        identifier, key = self.store.register(self.store.issue())
+        for kind, payload, code in cases:
+            with self.subTest(kind=kind, payload=payload):
+                device = await self.device()
+                device.credentials.write_bytes(identifier.to_bytes(4, 'big') + key)
+                device.credentials.chmod(0o600)
+                await device.authenticate()
+                if kind == Kind.COMMAND_RESULT:
+                    await self.app.admin(['mode', str(identifier), 'sleep'])
+                    self.assertEqual((await receive(device.reader))[0], Kind.COMMAND)
+                await device.send(kind, payload)
+                await self.assert_error_and_eof(device, code)
