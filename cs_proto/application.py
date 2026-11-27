@@ -4,6 +4,7 @@ import asyncio
 from decimal import Decimal, InvalidOperation
 import secrets
 
+from cs_proto.limits import Admission
 from cs_proto.session import Session
 from cs_proto.wire import Error, FrameError, Kind, command, encode, pack_command
 
@@ -28,6 +29,7 @@ class Application:
         if queue_size < 1 or quota < 1:
             raise ValueError('queue capacity and quota must be positive')
         self.store = store
+        self.admission = Admission(store.audit)
         self.active = {}
         self.dummy_key = secrets.token_bytes(32)
         self.queue = asyncio.Queue(queue_size)
@@ -37,13 +39,14 @@ class Application:
         await Session(self, reader, writer, ip).run()
 
     def check_login(self, ip):
-        pass
+        self.admission.check(ip)
 
     def registration_attempt(self, ip):
-        pass
+        self.admission.record(ip, registration=True)
 
     def auth_failure(self, ip):
         self.store.audit('auth_failure', ip)
+        self.admission.record(ip)
 
     async def work(self):
         while True:

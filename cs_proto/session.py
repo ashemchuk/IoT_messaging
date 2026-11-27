@@ -117,6 +117,9 @@ class Session:
             self.writer.close()
 
     async def run(self):
+        from cs_proto.store import IntegrityError
+        import sqlite3
+
         try:
             await self.authenticate()
             await self.exchange()
@@ -126,6 +129,15 @@ class Session:
             if exc.code is not None and not self.writer.is_closing():
                 try:
                     await self.error(exc.code)
+                except (OSError, TimeoutError):
+                    pass
+        except (IntegrityError, sqlite3.DatabaseError) as exc:
+            try:
+                self.app.store.audit('integrity_violation' if isinstance(exc, IntegrityError)
+                                     else 'database_failure', self.ip, self.device)
+            finally:
+                try:
+                    await self.error(Error.INTERNAL_ERROR)
                 except (OSError, TimeoutError):
                     pass
         except (OSError, TimeoutError, asyncio.IncompleteReadError):
