@@ -3,7 +3,6 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -93,24 +92,40 @@ class PermissionsTests(unittest.TestCase):
             account = pwd.getpwnam('nobody')
         except KeyError:
             account = pwd.getpwnam('_nobody')
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
             root = Path(directory)
             root.chmod(0o755)
             control = root / 'control'
             control.mkdir(mode=0o755)
+            probe = control / 'readable'
+            probe.write_text('probe\n')
+            probe.chmod(0o644)
+            child_options = dict(
+                user=account.pw_uid & 0xFFFFFFFF, group=account.pw_gid & 0xFFFFFFFF,
+                extra_groups=(), cwd=root, env={'LC_ALL': 'C'},
+                capture_output=True, check=False, timeout=5,
+            )
+            identity = subprocess.run(
+                ['/bin/sh', '-c', 'read value < "$1" && [ "$value" = probe ] && /usr/bin/id -u',
+                 'permission-probe', str(probe)], **child_options,
+            )
+            self.assertEqual(identity.returncode, 0, identity.stderr.decode())
+            self.assertEqual(int(identity.stdout) & 0xFFFFFFFF, account.pw_uid & 0xFFFFFFFF)
+
             for name, mode, operation in (
-                ('manifest.json', 0o644, 'ab'), ('checkpoint.json', 0o644, 'ab'),
-                ('master.key', 0o600, 'rb'),
+                ('manifest.json', 0o644, ': >> "$1"'),
+                ('checkpoint.json', 0o644, ': >> "$1"'),
+                ('master.key', 0o600, ': < "$1"'),
             ):
                 with self.subTest(name=name):
                     fixture = control / name
                     fixture.write_bytes(b'fixture')
                     fixture.chmod(mode)
                     result = subprocess.run(
-                        [sys.executable, '-c', 'import sys; open(sys.argv[1], sys.argv[2]).close()',
-                         str(fixture), operation],
-                        user=account.pw_uid, group=account.pw_gid, extra_groups=(),
-                        capture_output=True, check=False, timeout=5,
+                        ['/bin/sh', '-c', operation, 'permission-probe', str(fixture)],
+                        **child_options,
                     )
-                    self.assertIn(b'PermissionError', result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b'Permission denied', result.stderr)
+                    self.assertIn(os.fsencode(fixture), result.stderr)
                     self.assertEqual(fixture.read_bytes(), b'fixture')
