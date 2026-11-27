@@ -354,3 +354,20 @@ class TLSTests(unittest.IsolatedAsyncioTestCase):
             "SELECT 1 FROM security_events WHERE event='duplicate_session' AND device=?",
             (identifier,),
         ).fetchone())
+
+    async def test_AT10_proof_is_bound_to_session(self):
+        identifier, key = self.store.register(self.store.issue())
+        identifier_bytes = identifier.to_bytes(4, 'big')
+        first = await self.device()
+        await first.send(Kind.HELLO, identifier_bytes)
+        _, nonce = await receive(first.reader)
+        previous = proof(key, identifier, nonce)
+        await first.send(Kind.AUTH, previous)
+        self.assertEqual(await receive(first.reader), (Kind.AUTH_OK, b''))
+        first.writer.close()
+        await first.writer.wait_closed()
+        second = await self.device()
+        await second.send(Kind.HELLO, identifier_bytes)
+        self.assertNotEqual((await receive(second.reader))[1], nonce)
+        await second.send(Kind.AUTH, previous)
+        await self.assert_error_and_eof(second, Error.AUTHENTICATION_FAILED)
