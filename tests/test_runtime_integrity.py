@@ -1,5 +1,6 @@
 import asyncio
 import secrets
+import sqlite3
 import sys
 from unittest.mock import patch
 
@@ -26,7 +27,7 @@ class RuntimeIntegrityTests(TLSFixture):
         key = secrets.token_bytes(32)
         integrity.write_bytes(key)
         integrity.chmod(0o600)
-        store = Store(database, secrets.token_bytes(32), key)
+        store = Store(database, secrets.token_bytes(32), key, check_same_thread=False)
         self.addCleanup(store.db.close)
         config = directory / 'protected.json'
         config.write_text('{}')
@@ -68,7 +69,9 @@ class RuntimeIntegrityTests(TLSFixture):
                     device = Device(reader, writer, directory / 'device.bin')
                     await device.authenticate(store.issue())
                     await device.report()
-                    while not store.db.execute('SELECT 1 FROM sensor_data LIMIT 1').fetchone():
+                    observer = sqlite3.connect(database)
+                    self.addCleanup(observer.close)
+                    while not observer.execute('SELECT 1 FROM sensor_data LIMIT 1').fetchone():
                         await asyncio.sleep(0)
                     with (patch.object(sys, 'argv', args),
                           patch.object(verifier, 'time', SimpleNamespace(sleep=tick))):

@@ -77,8 +77,8 @@ def canonical(*values):
 
 
 class Store:
-    def __init__(self, path, master, integrity):
-        self.db = sqlite3.connect(path, isolation_level=None)
+    def __init__(self, path, master, integrity, *, check_same_thread=True):
+        self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=check_same_thread)
         self.db.execute('PRAGMA foreign_keys = ON')
         self.db.execute('PRAGMA journal_mode = WAL')
         self.db.executescript(SCHEMA)
@@ -322,3 +322,12 @@ class Store:
                 self.db.execute("""UPDATE commands SET late=?
                                    WHERE session=? AND id=? AND outcome='unknown' AND late IS NULL""",
                                 (result, sid, identifier))
+
+
+    def audit_listing(self):
+        return '\n'.join(str(row) for row in self.db.execute(
+            'SELECT id, timestamp, event, actor, device FROM security_events ORDER BY id DESC LIMIT 100'
+        ))
+
+    def device_listing(self):
+        return '\n'.join(str(row) for row in self.db.execute('SELECT id, status FROM devices'))

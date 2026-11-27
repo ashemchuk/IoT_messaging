@@ -43,8 +43,8 @@ class Session:
         kind, value = await self.expect(Kind.REGISTER, Kind.HELLO)
         self.app.check_login(self.ip)
         if kind == Kind.REGISTER:
-            self.app.registration_attempt(self.ip)
-            credentials = self.app.store.register(value)
+            await self.app.record_attempt(self.ip, registration=True)
+            credentials = await self.app.database(self.app.store.register, value)
             if credentials is None:
                 raise FrameError(Error.REGISTRATION_FAILED)
             identifier, key = credentials
@@ -52,25 +52,27 @@ class Session:
             _, value = await self.expect(Kind.HELLO)
             self.app.check_login(self.ip)
             if value != identifier:
-                self.app.auth_failure(self.ip)
+                await self.app.auth_failure(self.ip)
                 raise FrameError(Error.AUTHENTICATION_FAILED)
         identifier = value
         nonce = secrets.token_bytes(16)
         await self.send(Kind.CHALLENGE, nonce)
         _, value = await self.expect(Kind.AUTH)
         self.app.check_login(self.ip)
-        key = self.app.store.key_for(identifier)
-        valid = hmac.compare_digest(value, proof(key or self.app.dummy_key, identifier, nonce))
-        if not valid or key is None or identifier in self.app.active:
-            if valid and key is not None:
-                self.app.store.audit('duplicate_session', self.ip, identifier)
-            self.app.auth_failure(self.ip)
-            raise FrameError(Error.AUTHENTICATION_FAILED)
-        self.sid = self.app.store.open_session(identifier)
-        self.device = identifier
-        self.app.active[identifier] = self
-        self.app.store.audit('auth_success', self.ip, identifier)
-        await self.send(Kind.AUTH_OK)
+        async with self.app.state_lock:
+            key = await self.app.database(self.app.store.key_for, identifier)
+            valid = hmac.compare_digest(value, proof(key or self.app.dummy_key, identifier, nonce))
+            if not valid or key is None or identifier in self.app.active:
+                if valid and key is not None:
+                    await self.app.audit('duplicate_session', self.ip, identifier)
+                    self.app.notify(f'AD9: duplicate authenticated session rejected for device {identifier}')
+                await self.app.auth_failure(self.ip)
+                raise FrameError(Error.AUTHENTICATION_FAILED)
+            self.sid = await self.app.database(self.app.store.open_session, identifier)
+            self.device = identifier
+            self.app.active[identifier] = self
+            await self.app.audit('auth_success', self.ip, identifier)
+            await self.send(Kind.AUTH_OK)
 
     async def exchange(self):
         activity = self.loop.time()
@@ -94,7 +96,7 @@ class Session:
             if self.pong is not None:
                 allowed.add(Kind.PONG)
             value = validate(kind, payload, allowed, issued=self.issued)
-            self.app.store.check_session(self.sid)
+            await self.app.database(self.app.store.check_session, self.sid)
             self.tokens = min(20, self.tokens + (now - refill) * 10)
             refill = now
             if self.tokens < 1:
@@ -107,7 +109,7 @@ class Session:
                     await self.error(Error.INVALID_TELEMETRY)
                     continue
             else:
-                self.app.result(self, value, now)
+                await self.app.result(self, value, now)
             activity = now
 
     async def revoke(self):
@@ -123,7 +125,7 @@ class Session:
             await self.authenticate()
             await self.exchange()
         except FrameError as exc:
-            self.app.store.audit(exc.code.name if exc.code is not None else 'protocol_closed',
+            await self.app.audit(exc.code.name if exc.code is not None else 'protocol_closed',
                                  self.ip, self.device)
             if exc.code is not None and not self.writer.is_closing():
                 try:
@@ -132,7 +134,7 @@ class Session:
                     pass
         except (IntegrityError, sqlite3.DatabaseError) as exc:
             try:
-                self.app.store.audit('integrity_violation' if isinstance(exc, IntegrityError)
+                await self.app.audit('integrity_violation' if isinstance(exc, IntegrityError)
                                      else 'database_failure', self.ip, self.device)
             except sqlite3.DatabaseError:
                 self.loop.call_exception_handler({'message': 'Could not write the security audit'})
@@ -141,8 +143,10 @@ class Session:
                     await self.error(Error.INTERNAL_ERROR)
                 except (OSError, TimeoutError):
                     pass
+            if isinstance(exc, IntegrityError):
+                self.app.notify('AD9: protected database data failed integrity verification')
         except (OSError, TimeoutError, asyncio.IncompleteReadError):
             pass
         finally:
             if self.sid is not None:
-                self.app.end_session(self)
+                await self.app.end_session(self)

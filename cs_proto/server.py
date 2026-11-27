@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import fcntl
 import json
@@ -62,21 +63,42 @@ async def monitor(app, config, stop):
         except (OSError, ValueError, IntegrityError) as exc:
             print(f'Integrity check failed: {exc}', file=sys.stderr, flush=True)
             try:
-                app.store.audit('verifier_failure', 'system')
+                await app.audit('verifier_failure', 'system')
             finally:
                 stop.set()
             return
 
 
 async def serve(store, config):
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='sqlite') as executor:
+        try:
+            await serve_with_executor(store, config, executor)
+        finally:
+            await asyncio.get_running_loop().run_in_executor(executor, lambda: None)
+
+
+async def serve_with_executor(store, config, executor):
+    def notify(message):
+        print(message, file=sys.stderr, flush=True)
+
     app = Application(store, queue_size=config.get('queue_size', 32),
-                      quota=config.get('telemetry_quota', 100_000))
+                      quota=config.get('telemetry_quota', 100_000),
+                      executor=executor, notify=notify)
     transport = Transport(server_context(config['cert'], config['tls_key']), app.handle,
-                          blocked=app.admission.blocked, audit=store.audit)
+                          blocked=app.admission.blocked, audit=app.queue_audit)
     listener = await transport.start(config.get('host', '127.0.0.1'), config.get('port', 8443))
     stop = asyncio.Event()
     tasks = [asyncio.create_task(app.work()), asyncio.create_task(console(app, stop)),
              asyncio.create_task(monitor(app, config, stop))]
+    async def audit_worker():
+        try:
+            await app.work_audit()
+        except Exception:
+            notify('AD9: transport audit could not be persisted')
+            stop.set()
+            raise
+
+    audit_task = asyncio.create_task(audit_worker())
     async with listener:
         print(f'Listening on {listener.sockets[0].getsockname()}', flush=True)
         try:
@@ -87,6 +109,19 @@ async def serve(store, config):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            pending_commands = list(app.command_tasks)
+            for task in pending_commands:
+                task.cancel()
+            await asyncio.gather(*pending_commands, return_exceptions=True)
+            if not audit_task.done():
+                try:
+                    async with asyncio.timeout(2):
+                        await app.audit_queue.join()
+                except TimeoutError:
+                    notify('AD9: transport audit did not drain before shutdown')
+                finally:
+                    audit_task.cancel()
+            await asyncio.gather(audit_task, return_exceptions=True)
 
 
 def main():
@@ -107,7 +142,7 @@ def main():
             if str(args.config.resolve()) not in expected or manifest(Path(path) for path in expected) != expected:
                 raise IntegrityError('protected file mismatch')
             examine(config['database'], integrity, require_checkpoint(config))
-        store = Store(config['database'], master, integrity)
+        store = Store(config['database'], master, integrity, check_same_thread=False)
         try:
             if not args.init:
                 store.reset_sessions()
