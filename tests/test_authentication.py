@@ -43,11 +43,14 @@ class AuthenticationTests(TLSFixture):
     async def test_AT12_duplicate_preserves_session_and_logs(self):
         device = await self.device()
         identifier = await device.authenticate(self.store.issue())
+        notices = []
+        self.app.notify = notices.append
         duplicate = await self.device()
         await duplicate.send(Kind.HELLO, identifier.to_bytes(4, 'big'))
         _, nonce = await receive(duplicate.reader)
         await duplicate.send(Kind.AUTH, proof(self.store.key_for(identifier), identifier, nonce))
         await self.assert_error_and_eof(duplicate, Error.AUTHENTICATION_FAILED)
+        self.assertEqual(notices, [f'AD9: duplicate authenticated session rejected for device {identifier}'])
         await device.report()
         self.assertEqual(await self.app.admin(['mode', str(identifier), 'sleep']), '1')
         self.assertEqual((await receive(device.reader))[0], Kind.COMMAND)
