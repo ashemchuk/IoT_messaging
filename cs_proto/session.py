@@ -1,0 +1,135 @@
+"""Server authentication and connection state machine."""
+
+import asyncio
+import hmac
+import secrets
+
+from cs_proto.wire import Error, FrameError, Kind, encode, receive, validate
+
+
+def proof(key, identifier, nonce):
+    return hmac.digest(key, b'IOT-AUTH-V1' + identifier.to_bytes(4, 'big') + nonce, 'sha256')
+
+
+class Session:
+    def __init__(self, app, reader, writer, ip):
+        self.app = app
+        self.reader = reader
+        self.writer = writer
+        self.ip = ip
+        self.loop = asyncio.get_running_loop()
+        self.device = None
+        self.sid = None
+        self.issued = 0
+        self.pending = None
+        self.pong = None
+        self.tokens = 20
+
+    async def send(self, kind, payload=b''):
+        self.writer.write(encode(kind, payload))
+        async with asyncio.timeout(10):
+            await self.writer.drain()
+
+    async def error(self, code):
+        await self.send(Kind.ERROR, bytes([code]))
+
+    async def expect(self, *allowed):
+        kind, payload = await receive(self.reader, self.loop.time() + 10, stage_timeout=True)
+        return kind, validate(kind, payload, allowed)
+
+    async def authenticate(self):
+        kind, value = await self.expect(Kind.REGISTER, Kind.HELLO)
+        self.app.check_login(self.ip)
+        if kind == Kind.REGISTER:
+            self.app.registration_attempt(self.ip)
+            credentials = self.app.store.register(value)
+            if credentials is None:
+                raise FrameError(Error.REGISTRATION_FAILED)
+            identifier, key = credentials
+            await self.send(Kind.REGISTER_OK, identifier.to_bytes(4, 'big') + key)
+            _, value = await self.expect(Kind.HELLO)
+            self.app.check_login(self.ip)
+            if value != identifier:
+                self.app.auth_failure(self.ip)
+                raise FrameError(Error.AUTHENTICATION_FAILED)
+        identifier = value
+        nonce = secrets.token_bytes(16)
+        await self.send(Kind.CHALLENGE, nonce)
+        _, value = await self.expect(Kind.AUTH)
+        self.app.check_login(self.ip)
+        key = self.app.store.key_for(identifier)
+        valid = hmac.compare_digest(value, proof(key or self.app.dummy_key, identifier, nonce))
+        if not valid or key is None or identifier in self.app.active:
+            if valid and key is not None:
+                self.app.store.audit('duplicate_session', self.ip, identifier)
+            self.app.auth_failure(self.ip)
+            raise FrameError(Error.AUTHENTICATION_FAILED)
+        self.sid = self.app.store.open_session(identifier)
+        self.device = identifier
+        self.app.active[identifier] = self
+        self.app.store.audit('auth_success', self.ip, identifier)
+        await self.send(Kind.AUTH_OK)
+
+    async def exchange(self):
+        activity = self.loop.time()
+        refill = activity
+        while True:
+            deadline = self.pong if self.pong is not None else activity + 30
+            try:
+                async with asyncio.timeout_at(deadline):
+                    first = await self.reader.readexactly(1)
+                    if self.loop.time() >= deadline:
+                        raise FrameError(None)
+            except TimeoutError:
+                if self.pong is not None:
+                    raise FrameError(None) from None
+                await self.send(Kind.PING)
+                self.pong = self.loop.time() + 10
+                continue
+            kind, payload = await receive(self.reader, self.pong, first=first)
+            allowed = {Kind.TELEMETRY, Kind.COMMAND_RESULT}
+            if self.pong is not None:
+                allowed.add(Kind.PONG)
+            value = validate(kind, payload, allowed, issued=self.issued)
+            self.app.store.check_session(self.sid)
+            now = self.loop.time()
+            self.tokens = min(20, self.tokens + (now - refill) * 10)
+            refill = now
+            if self.tokens < 1:
+                raise FrameError(Error.RATE_LIMIT_EXCEEDED)
+            self.tokens -= 1
+            if kind == Kind.PONG:
+                self.pong = None
+            elif kind == Kind.TELEMETRY:
+                if not await self.app.telemetry(self, value):
+                    await self.error(Error.INVALID_TELEMETRY)
+                    continue
+            else:
+                self.app.result(self, value, now)
+            activity = now
+
+    async def revoke(self):
+        try:
+            await self.error(Error.ACCESS_REVOKED)
+        except (OSError, TimeoutError):
+            pass
+        finally:
+            self.writer.close()
+
+    async def run(self):
+        try:
+            await self.authenticate()
+            await self.exchange()
+        except FrameError as exc:
+            self.app.store.audit(exc.code.name if exc.code is not None else 'protocol_closed',
+                                 self.ip, self.device)
+            if exc.code is not None and not self.writer.is_closing():
+                try:
+                    await self.error(exc.code)
+                except (OSError, TimeoutError):
+                    pass
+        except (OSError, TimeoutError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            if self.sid is not None:
+                self.app.end_session(self)
