@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+from itertools import chain
 import json
 from pathlib import Path
 import sqlite3
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import time
 
+from cs_proto.audit_archive import archive_directory, read_segments
 from cs_proto.store import IntegrityError, Store, canonical, read_secret
 
 
@@ -30,7 +32,7 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def examine(database, integrity, previous):
+def examine(database, integrity, previous, archive=None):
     store = Store.__new__(Store)
     store.integrity = integrity
     store.db = sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True)
@@ -43,14 +45,22 @@ def examine(database, integrity, previous):
             audit = bytes(32)
             number = 0
             confirmed = previous['number'] if previous else 0
-            for row in store.db.execute('SELECT * FROM security_events ORDER BY id'):
+            boundary, anchor = store.audit_base()
+            directory = Path(archive) if archive is not None else archive_directory(database)
+            archived = read_segments(directory, boundary)
+            live = store.db.execute('SELECT * FROM security_events ORDER BY id')
+            for row in chain(archived, live):
                 number += 1
                 if row[0] != number:
                     raise IntegrityError('audit sequence gap')
                 audit = hashlib.sha256(audit + canonical(*row[:-1])).digest()
                 store.check_mac(row[-1], audit)
+                if number == boundary:
+                    store.check_mac(anchor, audit)
                 if number == confirmed and audit.hex() != previous['audit']:
                     raise IntegrityError('confirmed audit prefix changed')
+            if number < boundary:
+                raise IntegrityError('archive prefix missing')
             if number < confirmed:
                 raise IntegrityError('confirmed audit prefix missing')
             return dict(revision=revision, state=digest.hex(), number=number, audit=audit.hex())
@@ -58,12 +68,12 @@ def examine(database, integrity, previous):
         store.db.close()
 
 
-def check(manifest_path, checkpoint_path, database, integrity):
+def check(manifest_path, checkpoint_path, database, integrity, archive=None):
     expected = json.loads(manifest_path.read_text())
     if not expected or manifest(Path(path) for path in expected) != expected:
         raise IntegrityError('protected file mismatch')
     previous = json.loads(checkpoint_path.read_text()) if checkpoint_path.exists() else None
-    result = examine(database, integrity, previous)
+    result = examine(database, integrity, previous, archive)
     write_json(checkpoint_path, result)
 
 
@@ -78,6 +88,7 @@ def main():
     verify.add_argument('checkpoint', type=Path)
     verify.add_argument('database', type=Path)
     verify.add_argument('integrity', type=read_secret)
+    verify.add_argument('--archive-dir', type=Path)
     verify.add_argument('--watch', action='store_true')
     args = parser.parse_args()
     if args.operation == 'manifest':
@@ -86,7 +97,7 @@ def main():
     failure = args.checkpoint.with_suffix('.failed')
     while True:
         try:
-            check(args.manifest, args.checkpoint, args.database, args.integrity)
+            check(args.manifest, args.checkpoint, args.database, args.integrity, args.archive_dir)
         except (OSError, ValueError, TypeError, KeyError, IntegrityError, sqlite3.DatabaseError,
                 struct.error) as exc:
             write_json(failure, {'error': str(exc)})

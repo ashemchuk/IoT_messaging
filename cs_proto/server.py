@@ -14,6 +14,7 @@ import threading
 import time
 
 from cs_proto.application import Application
+from cs_proto.audit_archive import archive_directory
 from cs_proto.store import IntegrityError, Store, read_secret
 from cs_proto.transport import Transport, server_context
 from cs_proto.verifier import examine, manifest
@@ -137,12 +138,14 @@ def main():
         parser.error('master and integrity keys must differ')
     with open(config['database'] + '.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        archive = config.get('audit_archive_dir', archive_directory(config['database']))
         if not args.init:
             expected = json.loads(Path(config['manifest']).read_text())
             if str(args.config.resolve()) not in expected or manifest(Path(path) for path in expected) != expected:
                 raise IntegrityError('protected file mismatch')
-            examine(config['database'], integrity, require_checkpoint(config))
-        store = Store(config['database'], master, integrity, check_same_thread=False)
+            examine(config['database'], integrity, require_checkpoint(config), archive)
+        store = Store(config['database'], master, integrity, check_same_thread=False,
+                      audit_archive=archive, audit_keep_rows=config.get('audit_keep_rows', 10_000))
         try:
             if not args.init:
                 store.reset_sessions()

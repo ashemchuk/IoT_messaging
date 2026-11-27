@@ -14,6 +14,7 @@ import time
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from cs_proto.audit_archive import save_segment
 from cs_proto.wire import Error, FrameError
 
 
@@ -47,6 +48,10 @@ CREATE TABLE IF NOT EXISTS security_events (
     id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, event TEXT NOT NULL,
     actor TEXT NOT NULL, device INTEGER, digest BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS audit_base (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    number INTEGER NOT NULL, digest BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS critical (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     revision INTEGER NOT NULL, digest BLOB NOT NULL, mac BLOB NOT NULL
@@ -77,7 +82,12 @@ def canonical(*values):
 
 
 class Store:
-    def __init__(self, path, master, integrity, *, check_same_thread=True):
+    def __init__(self, path, master, integrity, *, check_same_thread=True,
+                 audit_archive=None, audit_keep_rows=10_000):
+        if not isinstance(audit_keep_rows, int) or audit_keep_rows < 2:
+            raise ValueError('audit_keep_rows must be an integer >= 2')
+        self.audit_archive = Path(audit_archive) if audit_archive is not None else None
+        self.audit_keep_rows = audit_keep_rows
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=check_same_thread)
         self.db.execute('PRAGMA foreign_keys = ON')
         self.db.execute('PRAGMA journal_mode = WAL')
@@ -270,13 +280,40 @@ class Store:
             for (sid,) in self.db.execute('SELECT id FROM sessions WHERE ended IS NULL').fetchall():
                 self._end(sid)
 
+    def audit_base(self):
+        # Databases created before audit rotation have an implicit zero boundary.
+        exists = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='audit_base'").fetchone()
+        if exists:
+            row = self.db.execute('SELECT number, digest FROM audit_base WHERE singleton=1').fetchone()
+            if row is not None:
+                return row
+        return 0, bytes(32)
+
+    def rotate_audit(self, identifier, base):
+        if self.audit_archive is None or identifier - base <= self.audit_keep_rows:
+            return
+        rows = self.db.execute(
+            'SELECT * FROM security_events ORDER BY id LIMIT ?', (self.audit_keep_rows // 2,)
+        ).fetchall()
+        if len(rows) != self.audit_keep_rows // 2 or rows[0][0] != base + 1:
+            raise IntegrityError('audit gap before rotation')
+        try:
+            save_segment(self.audit_archive, rows)
+        except OSError as exc:
+            raise sqlite3.OperationalError('cannot persist audit archive') from exc
+        end, *_, digest = rows[-1]
+        self.db.execute('INSERT OR REPLACE INTO audit_base VALUES (1, ?, ?)', (end, digest))
+        self.db.execute('DELETE FROM security_events WHERE id <= ?', (end,))
+
     def _audit(self, event, actor, device):
         last = self.db.execute('SELECT id, digest FROM security_events ORDER BY id DESC LIMIT 1').fetchone()
-        identifier, previous = last or (0, bytes(32))
+        base = self.audit_base()
+        identifier, previous = last or base
         timestamp = milliseconds()
         fields = (identifier + 1, timestamp, event, actor, device)
         digest = hashlib.sha256(previous + canonical(*fields)).digest()
         self.db.execute('INSERT INTO security_events VALUES (?, ?, ?, ?, ?, ?)', (*fields, digest))
+        self.rotate_audit(identifier + 1, base[0])
 
     def audit(self, event, actor, device=None):
         with self.transaction():
