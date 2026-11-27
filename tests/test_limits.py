@@ -106,7 +106,7 @@ class LimitsTests(TLSFixture):
                                 '127.0.0.1', port, local_addr=(source, 0), **options)
                             self.assertEqual(writer.get_extra_info('sockname')[0], source)
                             writers.append(writer)
-                        while len(transport.tasks) < maximum:
+                        while len(transport.tasks) < maximum or (tls and transport.handshakes):
                             await asyncio.sleep(0)
                         self.assertEqual(dict(transport.connections),
                                          dict.fromkeys(sources[:maximum], 1))
