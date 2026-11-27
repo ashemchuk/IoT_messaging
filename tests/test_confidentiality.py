@@ -88,7 +88,7 @@ class ConfidentialityTests(TLSFixture):
         interface = 'lo0' if sys.platform == 'darwin' else 'lo'
         capture = self.path / 'telemetry.pcap'
         process = await asyncio.create_subprocess_exec(
-            tcpdump, '-U', '-n', '-i', interface, '-s', '0', '-w', str(capture),
+            tcpdump, '--immediate-mode', '-U', '-n', '-i', interface, '-s', '0', '-w', str(capture),
             'tcp', 'port', str(self.port), stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
