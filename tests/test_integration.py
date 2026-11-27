@@ -76,6 +76,36 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(error.exception.code, code)
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 64)
 
+    def test_PT23_PT24(self):
+        device, _ = self.store.register(self.store.issue())
+        sid = self.store.open_session(device)
+        self.store.add_command(sid, 1, 1, ['5'])
+        self.store.expire_command(sid, 1)
+        self.store.add_command(sid, 2, 2, ['sleep'])
+        self.store.save_result(sid, 1, 0, ['first'], False)
+        self.store.save_result(sid, 1, 0, ['repeated'], False)
+        self.store.save_result(sid, 2, 0, [], True)
+        self.store.save_result(sid, 2, 2, ['repeated'], False)
+        rows = self.store.db.execute(
+            'SELECT id, outcome, result, late FROM commands ORDER BY id'
+        ).fetchall()
+        self.assertEqual(rows, [(1, 'unknown', None, b'[0,["first"]]'),
+                                (2, 'reported', b'[0,[]]', None)])
+
+    def test_IT8_IT10(self):
+        import sqlite3
+
+        old = self.path.with_name('old')
+        with sqlite3.connect(old) as backup:
+            self.store.db.backup(backup)
+        self.store.register(self.store.issue())
+        checkpoint = examine(self.path, self.integrity, None)
+        with self.assertRaisesRegex(IntegrityError, 'rollback'):
+            examine(old, self.integrity, checkpoint)
+        self.store.db.execute('DELETE FROM security_events WHERE id=(SELECT max(id) FROM security_events)')
+        with self.assertRaisesRegex(IntegrityError, 'prefix missing'):
+            examine(self.path, self.integrity, checkpoint)
+
 
 class AdmissionTests(unittest.TestCase):
     def test_DT1_DT2(self):
