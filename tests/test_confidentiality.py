@@ -130,7 +130,8 @@ class ConfidentialityTests(TLSFixture):
         if tshark:
             analyzer = await asyncio.create_subprocess_exec(
                 tshark, '-r', str(capture), '-d', f'tcp.port=={self.port},tls',
-                '-Y', 'tls.record.content_type == 23', '-T', 'fields', '-e', 'tcp.srcport',
+                '-Y', 'tls.record.opaque_type == 23 || tls.record.content_type == 23',
+                '-T', 'fields', '-e', 'tcp.srcport',
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             records, error = await asyncio.wait_for(analyzer.communicate(), 5)
