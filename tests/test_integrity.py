@@ -5,6 +5,7 @@ import secrets
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cs_proto.store import IntegrityError, Store, canonical
 from cs_proto.verifier import examine
@@ -21,12 +22,16 @@ class IntegrityTests(unittest.TestCase):
 
     def test_IT5_unsigned_token_is_rejected(self):
         token = secrets.token_bytes(16)
-        before = self.store.db.total_changes
-        self.store.db.execute('INSERT INTO tokens VALUES (?, 0, ?, 0, 0, ?)',
-                              (hashlib.sha256(token).digest(), 2**62, bytes(32)))
-        with self.assertRaises(IntegrityError):
-            self.store.register(token)
-        self.assertEqual(self.store.db.total_changes, before + 1)
+        with self.store.transaction():
+            revision, _ = self.store.verify_critical()
+            self.store.db.execute('INSERT INTO tokens VALUES (?, 0, ?, 0, 0, ?)',
+                                  (hashlib.sha256(token).digest(), 2**62, bytes(32)))
+            # Keep the outer fixture valid so registration reaches the token HMAC.
+            self.store.seal(revision + 1)
+        with patch.object(self.store, 'token_mac', wraps=self.store.token_mac) as token_mac:
+            with self.assertRaisesRegex(IntegrityError, 'record authentication failed'):
+                self.store.register(token)
+            token_mac.assert_called_once()
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM devices').fetchone()[0], 0)
 
     def test_IT6_IT7_device_ciphertext_and_id_binding(self):
@@ -63,6 +68,7 @@ class IntegrityTests(unittest.TestCase):
     def test_IT14_all_token_fields_are_authenticated(self):
         token = self.store.issue()
         digest = hashlib.sha256(token).digest()
+        revision, _ = self.store.verify_critical()
         changes = (
             'purpose=1', 'expires=expires+1', 'used=1', 'device=1',
         )
@@ -73,13 +79,17 @@ class IntegrityTests(unittest.TestCase):
                 ).fetchone()
                 try:
                     self.store.db.execute(f'UPDATE tokens SET {change} WHERE digest=?', (digest,))
-                    with self.assertRaises(IntegrityError):
-                        self.store.register(token)
+                    self.store.seal(revision)
+                    with patch.object(self.store, 'token_mac', wraps=self.store.token_mac) as token_mac:
+                        with self.assertRaisesRegex(IntegrityError, 'record authentication failed'):
+                            self.store.register(token)
+                        token_mac.assert_called_once()
                 finally:
                     self.store.db.execute(
                         'UPDATE tokens SET purpose=?, expires=?, used=?, device=? WHERE digest=?',
                         (*original, digest),
                     )
+                    self.store.seal(revision)
         self.assertIsNotNone(self.store.register(token))
 
 
