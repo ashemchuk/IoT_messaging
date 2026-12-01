@@ -5,6 +5,7 @@ from collections import Counter
 import ssl
 
 
+# Загружает сертификат и ключ сервера для TLS 1.3.
 def server_context(cert, key):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -14,6 +15,7 @@ def server_context(cert, key):
 
 
 class Transport:
+    # Настраивает обработчики и счётчики соединений и рукопожатий.
     def __init__(self, context, handler, *, blocked=lambda ip: False, audit=lambda event, ip: None):
         self.context = context
         self.handler = handler
@@ -23,9 +25,11 @@ class Transport:
         self.handshakes = 0
         self.tasks = set()
 
+    # Создаёт TCP-слушатель с ограниченным буфером чтения.
     async def start(self, host, port):
         return await asyncio.start_server(self.accept, host, port, limit=2048)
 
+    # Проверяет лимиты приёма и запускает обработку допустимого подключения.
     def accept(self, reader, writer):
         ip = writer.get_extra_info('peername')[0]
         if (self.blocked(ip) or len(self.tasks) >= 100
@@ -41,6 +45,7 @@ class Transport:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
+    # Устанавливает TLS в заданный срок и освобождает ресурсы при закрытии.
     async def _serve(self, reader, writer, ip, deadline):
         try:
             try:

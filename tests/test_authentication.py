@@ -9,6 +9,7 @@ from tls_fixture import TLSFixture
 
 
 class AuthenticationTests(TLSFixture):
+    # Проверяет срок действия и погашение токена и сохранение действующего ключа.
     async def test_AT3_AT5_AT6_registration_state(self):
         with patch('cs_proto.store.milliseconds', return_value=1000):
             expired = self.store.issue()
@@ -30,6 +31,7 @@ class AuthenticationTests(TLSFixture):
         await self.assert_error_and_eof(another, Error.REGISTRATION_FAILED)
         self.assertEqual(self.store.key_for(identifier), key)
 
+    # Проверяет закрытие соединения по дедлайну ожидания AUTH.
     async def test_AT11_challenge_deadline(self):
         identifier, _ = self.store.register(self.store.issue())
         device = await self.device()
@@ -40,6 +42,7 @@ class AuthenticationTests(TLSFixture):
             self.assertEqual(await device.reader.read(), b'')
         self.assertFalse(self.app.active)
 
+    # Проверяет отказ дублирующей сессии, уведомление и сохранение прежней сессии.
     async def test_AT12_duplicate_preserves_session_and_logs(self):
         device = await self.device()
         identifier = await device.authenticate(self.store.issue())
@@ -59,6 +62,7 @@ class AuthenticationTests(TLSFixture):
             (identifier,),
         ).fetchone())
 
+    # Проверяет отказ при использовании доказательства из предыдущей сессии.
     async def test_AT10_proof_is_bound_to_session(self):
         identifier, key = self.store.register(self.store.issue())
         identifier_bytes = identifier.to_bytes(4, 'big')

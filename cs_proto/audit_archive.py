@@ -6,10 +6,12 @@ from pathlib import Path
 import tempfile
 
 
+# Строит путь к каталогу архива рядом с файлом БД.
 def archive_directory(database):
     return Path(str(database) + '.audit')
 
 
+# Синхронизирует изменения каталога с файловой системой.
 def sync_directory(directory):
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -18,6 +20,7 @@ def sync_directory(directory):
         os.close(fd)
 
 
+# Записывает сегмент аудита и при повторе проверяет совпадение его содержимого.
 def save_segment(directory, rows):
     directory.mkdir(mode=0o750, exist_ok=True)
     sync_directory(directory.parent)
@@ -40,6 +43,7 @@ def save_segment(directory, rows):
         sync_directory(directory)
 
 
+# Читает архивные события по порядку до границы, зафиксированной в SQLite.
 def read_segments(directory, boundary):
     if not boundary:
         return

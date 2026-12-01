@@ -8,12 +8,14 @@ from cs_proto.application import Application
 
 
 class DatabaseWorkerTests(unittest.IsolatedAsyncioTestCase):
+    # Проверяет, что цикл событий отвечает, пока рабочий поток ждёт SQLite.
     async def test_sqlite_wait_does_not_block_network_event_loop(self):
         loop = asyncio.get_running_loop()
         started = asyncio.Event()
         release = threading.Event()
         store = Mock()
 
+        # Уведомляет цикл о начале запроса и блокирует поток до сигнала теста.
         def slow_query():
             loop.call_soon_threadsafe(started.set)
             if not release.wait(2):

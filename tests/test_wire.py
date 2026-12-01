@@ -5,6 +5,7 @@ from cs_proto.wire import Error, FrameError, Kind, encode, receive, validate
 
 
 class WireTests(unittest.IsolatedAsyncioTestCase):
+    # Сверяет байты HELLO и проверяет сборку фрагментов и разделение кадров.
     async def test_PT14_PT15_PT19(self):
         hello = encode(Kind.HELLO, bytes.fromhex('01020304'))
         self.assertEqual(hello.hex(), '0120000401020304')
@@ -16,6 +17,7 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await task, (Kind.HELLO, hello[4:]))
         self.assertEqual(await receive(reader), (Kind.PONG, b''))
 
+    # Проверяет отказ по превышенной длине до чтения полезной нагрузки.
     async def test_PT7(self):
         reader = asyncio.StreamReader()
         reader.feed_data(bytes.fromhex('01300401'))
@@ -23,6 +25,7 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             await receive(reader)
         self.assertIsNone(error.exception.code)
 
+    # Проверяет приоритет направления и состояния над проверкой длины.
     def test_PT18(self):
         for kind, code in [(Kind.COMMAND, Error.INVALID_DIRECTION),
                            (Kind.TELEMETRY, Error.INVALID_STATE)]:

@@ -12,6 +12,7 @@ from tls_fixture import TLSFixture
 
 
 class RuntimeIntegrityTests(TLSFixture):
+    # Проверяет уведомление и остановку работающего сервера после изменения защищённого файла.
     async def test_IT2_runtime_verifier_stops_service(self):
         from contextlib import redirect_stderr
         from io import StringIO
@@ -36,6 +37,7 @@ class RuntimeIntegrityTests(TLSFixture):
         verifier.write_json(manifest, verifier.manifest([config]))
         sleeps = []
 
+        # Продвигает цикл проверки и имитирует изменение защищённой конфигурации.
         def tick(seconds):
             sleeps.append(seconds)
             config.write_text('{"changed": true}')
@@ -46,11 +48,13 @@ class RuntimeIntegrityTests(TLSFixture):
         started = asyncio.get_running_loop().create_future()
         original_start = Transport.start
 
+        # Запускает реальный слушатель и передаёт тесту назначенный порт.
         async def start(transport, host, port):
             listener = await original_start(transport, host, port)
             started.set_result(listener.sockets[0].getsockname()[1])
             return listener
 
+        # Удерживает фоновую задачу консоли без чтения стандартного ввода.
         async def console(*_):
             await asyncio.Event().wait()
 

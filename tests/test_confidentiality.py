@@ -9,10 +9,12 @@ from tls_fixture import TLSFixture
 
 
 class ConfidentialityTests(TLSFixture):
+    # Проверяет отсутствие открытых секретов и показаний в перехвате TLS-потока.
     async def test_CT1_tls_transport_hides_application_payload(self):
         captured = bytearray()
         pumps = []
 
+        # Передаёт байты в одном направлении и добавляет их в тестовый захват.
         async def relay(source, destination):
             try:
                 while chunk := await source.read(4096):
@@ -24,10 +26,12 @@ class ConfidentialityTests(TLSFixture):
             finally:
                 destination.close()
 
+        # Соединяет локального клиента с сервером и запускает передачу в обе стороны.
         async def proxy(reader, writer):
             upstream, backend = await asyncio.open_connection('127.0.0.1', self.port)
             await asyncio.gather(relay(reader, backend), relay(upstream, writer))
 
+        # Запускает задачу прокси для принятого локального подключения.
         def accept(reader, writer):
             pumps.append(asyncio.create_task(proxy(reader, writer)))
 
@@ -53,6 +57,7 @@ class ConfidentialityTests(TLSFixture):
                 writer.close()
                 await asyncio.gather(*pumps)
 
+    # Проверяет аудит отказов, реакцию на порчу записи и отсутствие секретов в журнале.
     async def test_CT4_CT7_CT8_audit_and_access(self):
         token = self.store.issue()
         identifier, key = self.store.register(token)
@@ -77,6 +82,7 @@ class ConfidentialityTests(TLSFixture):
             self.assertNotIn(repr(secret)[2:-1].encode(), journal)
             self.assertNotIn(secret.hex().encode(), journal)
 
+    # Захватывает пакеты loopback и при наличии tshark сверяет TLS в обоих направлениях.
     async def test_CT1_loopback_packet_capture(self):
         import shutil
         import signal

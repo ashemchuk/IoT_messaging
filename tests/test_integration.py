@@ -21,6 +21,7 @@ from tls_fixture import TLSFixture
 
 
 class DatabaseTests(unittest.TestCase):
+    # Подготавливает временную SQLite и тестовые ключи для проверок хранилища.
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -29,6 +30,7 @@ class DatabaseTests(unittest.TestCase):
         self.store = Store(self.path, secrets.token_bytes(32), self.integrity)
         self.addCleanup(self.store.db.close)
 
+    # Проверяет срок и одноразовость токена, шифрование ключей и восстановление устройства.
     def test_AT5_AT6_TR6_TR15_CT2_CT3(self):
         with patch('cs_proto.store.milliseconds', return_value=1000):
             expired = self.store.issue()
@@ -50,6 +52,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.store.key_for(identifier), new)
         self.assertIsNone(self.store.register(two))
 
+    # Проверяет обнаружение изменения статуса устройства и записи аудита.
     def test_IT4_IT9(self):
         self.store.register(self.store.issue())
         checkpoint = examine(self.path, self.integrity, None)
@@ -60,6 +63,7 @@ class DatabaseTests(unittest.TestCase):
         with self.assertRaises(IntegrityError):
             self.store.key_for(1)
 
+    # Проверяет квоты метрик и отклонение записи от прежней сессии.
     def test_DT8_DT10_TR14(self):
         device, _ = self.store.register(self.store.issue())
         old = self.store.open_session(device)
@@ -77,6 +81,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(error.exception.code, code)
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 64)
 
+    # Проверяет сохранение запоздалых результатов и игнорирование повторов в БД.
     def test_PT23_PT24(self):
         device, _ = self.store.register(self.store.issue())
         sid = self.store.open_session(device)
@@ -93,6 +98,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(rows, [(1, 'unknown', None, b'[0,["first"]]'),
                                 (2, 'reported', b'[0,[]]', None)])
 
+    # Проверяет обнаружение отката БД и удаления подтверждённого события.
     def test_IT8_IT10(self):
         import sqlite3
 
@@ -109,6 +115,7 @@ class DatabaseTests(unittest.TestCase):
 
 
 class AdmissionTests(unittest.TestCase):
+    # Проверяет пороги попыток регистрации и входа с управляемыми часами.
     def test_DT1_DT2(self):
         for registration, limit in [(True, 5), (False, 10)]:
             clock = [0]
@@ -126,6 +133,7 @@ class AdmissionTests(unittest.TestCase):
 
 
 class TLSTests(TLSFixture):
+    # Проверяет запуск CLI, аудит выдачи токена и реакцию на изменение манифеста.
     async def test_IT1_IT3_CT6_server_entrypoint(self):
         runtime = self.path / 'runtime'
         runtime.mkdir()
@@ -145,6 +153,7 @@ class TLSTests(TLSFixture):
             manifest=str(control), checkpoint=str(checkpoint),
         )))
 
+        # Запускает модуль в отдельном процессе и возвращает его вывод и код завершения.
         async def run(module, *args, stdin=None):
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, '-m', module, *args, stdin=asyncio.subprocess.PIPE,
@@ -180,12 +189,14 @@ class TLSTests(TLSFixture):
         self.assertNotEqual(status, 0)
         self.assertTrue(checkpoint.with_suffix('.failed').exists())
 
+    # Проверяет отказ клиента при недоверенном сертификате или чужом имени сервера.
     async def test_AT1_AT2(self):
         with self.assertRaises(ssl.SSLCertVerificationError):
             await self.device(context=ssl.create_default_context())
         with self.assertRaises(ssl.SSLCertVerificationError):
             await self.device(name='other.example')
 
+    # Проверяет обмен после регистрации, отказ дубликату, BUSY и блокировку устройства.
     async def test_AT3_AT8_AT12_PT22_PT25_TR1(self):
         device = await self.device()
         identifier = await device.authenticate(self.store.issue())
@@ -210,6 +221,7 @@ class TLSTests(TLSFixture):
         again = await self.device()
         self.assertEqual(await again.authenticate(), identifier)
 
+    # Проверяет отказ по неизвестному токену и по неизвестному идентификатору.
     async def test_AT4_unknown_device(self):
         device = await self.device()
         await device.send(Kind.REGISTER, secrets.token_bytes(16))
@@ -220,6 +232,7 @@ class TLSTests(TLSFixture):
         await device.send(Kind.AUTH, proof(secrets.token_bytes(32), 1, nonce))
         self.assertEqual(await receive(device.reader), (Kind.ERROR, bytes([Error.AUTHENTICATION_FAILED])))
 
+    # Проверяет конкурентную регистрацию, несовпадение ID и отказ с неверным ключом.
     async def test_AT7_AT9_AT13(self):
         token = self.store.issue()
         devices = await asyncio.gather(self.device(), self.device())
@@ -239,6 +252,7 @@ class TLSTests(TLSFixture):
         await device.send(Kind.AUTH, proof(secrets.token_bytes(32), 1, nonce))
         await self.assert_error_and_eof(device, Error.AUTHENTICATION_FAILED)
 
+    # Проверяет отказ для недопустимой телеметрии без разрыва сессии.
     async def test_PT20(self):
         device = await self.device(filename='metrics.bin')
         await device.authenticate(self.store.issue())
@@ -251,6 +265,7 @@ class TLSTests(TLSFixture):
         await asyncio.sleep(0.05)
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 3)
 
+    # Проверяет нарушение состояния до входа и закрытие после фатального ERROR.
     async def test_PT1_PT18_PT26(self):
         device = await self.device()
         device.writer.write(encode(Kind.TELEMETRY))

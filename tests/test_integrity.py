@@ -12,6 +12,7 @@ from cs_proto.verifier import examine
 
 
 class IntegrityTests(unittest.TestCase):
+    # Создаёт временную БД и ключ контроля целостности.
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -20,6 +21,7 @@ class IntegrityTests(unittest.TestCase):
         self.store = Store(self.path, secrets.token_bytes(32), self.integrity)
         self.addCleanup(self.store.db.close)
 
+    # Проверяет отказ регистрации по записи токена без действительного HMAC.
     def test_IT5_unsigned_token_is_rejected(self):
         token = secrets.token_bytes(16)
         with self.store.transaction():
@@ -34,6 +36,7 @@ class IntegrityTests(unittest.TestCase):
             token_mac.assert_called_once()
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM devices').fetchone()[0], 0)
 
+    # Проверяет аутентификацию шифротекста и его привязку к идентификатору.
     def test_IT6_IT7_device_ciphertext_and_id_binding(self):
         first, _ = self.store.register(self.store.issue())
         second, _ = self.store.register(self.store.issue())
@@ -48,6 +51,7 @@ class IntegrityTests(unittest.TestCase):
                 with self.assertRaisesRegex(IntegrityError, 'device credential failed authentication'):
                     self.store.key_for(target)
 
+    # Проверяет, что независимая точка фиксирует подтверждённую историю аудита.
     def test_IT11_confirmed_checkpoint_independently_binds_audit(self):
         self.store.issue()
         self.store.audit('additional_event', 'tester')
@@ -65,6 +69,7 @@ class IntegrityTests(unittest.TestCase):
         with self.assertRaisesRegex(IntegrityError, 'confirmed audit prefix changed'):
             examine(self.path, self.integrity, committed)
 
+    # Проверяет, что HMAC защищает каждое значимое поле записи токена.
     def test_IT14_all_token_fields_are_authenticated(self):
         token = self.store.issue()
         digest = hashlib.sha256(token).digest()
@@ -95,6 +100,7 @@ class IntegrityTests(unittest.TestCase):
 
 @unittest.skipUnless(os.geteuid() == 0, 'requires a privileged fixture with a separate OS account')
 class PermissionsTests(unittest.TestCase):
+    # Проверяет запреты записи и чтения из отдельной учётной записи ОС.
     def test_IT12_IT13_CT5_independent_accounts(self):
         import pwd
 

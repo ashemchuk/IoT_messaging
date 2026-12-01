@@ -63,10 +63,12 @@ class IntegrityError(Exception):
     pass
 
 
+# Возвращает текущее время Unix в миллисекундах.
 def milliseconds():
     return time.time_ns() // 1_000_000
 
 
+# Читает 32-байтовый ключ из файла с правами только для владельца.
 def read_secret(filename):
     path = Path(filename)
     if stat.S_IMODE(path.stat().st_mode) & 0o077:
@@ -77,11 +79,13 @@ def read_secret(filename):
     return key
 
 
+# Кодирует значения в однозначное байтовое представление для хеширования.
 def canonical(*values):
     return json.dumps(values, separators=(',', ':'), ensure_ascii=True).encode('ascii')
 
 
 class Store:
+    # Подключает SQLite, создаёт таблицы и настраивает шифрование и архив.
     def __init__(self, path, master, integrity, *, check_same_thread=True,
                  audit_archive=None, audit_keep_rows=10_000):
         if not isinstance(audit_keep_rows, int) or audit_keep_rows < 2:
@@ -100,6 +104,7 @@ class Store:
                     raise IntegrityError('missing critical revision')
                 self.seal(0)
 
+    # Открывает транзакцию и откатывает изменения, если операция завершилась ошибкой.
     @contextmanager
     def transaction(self, *, write=True):
         self.db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
@@ -110,25 +115,30 @@ class Store:
             self.db.rollback()
             raise
 
+    # Вычисляет HMAC для заданного назначения и данных.
     def mac(self, domain, payload):
         return hmac.digest(self.integrity, domain + payload, 'sha256')
 
+    # Сравнивает контрольное значение с ожидаемым за постоянное время.
     def check_mac(self, received, expected):
         if not isinstance(received, bytes) or not hmac.compare_digest(received, expected):
             raise IntegrityError('record authentication failed')
 
+    # Подписывает запись токена в порядке полей, заданном спецификацией.
     def token_mac(self, digest, purpose, expires, used, device):
         try:
             return self.mac(b'token\0', digest + struct.pack('!BQBI', purpose, expires, used, device))
         except (TypeError, struct.error):
             raise IntegrityError('invalid token record') from None
 
+    # Вычисляет HMAC статуса и зашифрованного ключа устройства.
     def device_mac(self, identifier, status, nonce, ciphertext):
         if any(value is not None and not isinstance(value, bytes) for value in (nonce, ciphertext)):
             raise IntegrityError('invalid device record')
         return self.mac(b'device\0', canonical(identifier, status, (nonce or b'').hex(),
                                                 (ciphertext or b'').hex()))
 
+    # Читает запись устройства и проверяет её HMAC.
     def device(self, identifier):
         row = self.db.execute('SELECT status, nonce, ciphertext, mac FROM devices WHERE id=?',
                               (identifier,)).fetchone()
@@ -137,6 +147,7 @@ class Store:
             self.check_mac(mac, self.device_mac(identifier, status, nonce, ciphertext))
             return status, nonce, ciphertext
 
+    # Расшифровывает ключ активного устройства с привязкой к его идентификатору.
     def key_for(self, identifier):
         record = self.device(identifier)
         if record is None or record[0] != 'ACTIVE':
@@ -146,6 +157,7 @@ class Store:
         except (InvalidTag, TypeError, ValueError):
             raise IntegrityError('device credential failed authentication') from None
 
+    # Вычисляет контрольный хеш критических таблиц в стабильном порядке.
     def snapshot(self):
         digest = hashlib.sha256()
         for table, order in [('devices', 'id'), ('tokens', 'digest'), ('nonces', 'nonce')]:
@@ -155,12 +167,14 @@ class Store:
                                           for value in row)) + b'\n')
         return digest.digest()
 
+    # Сохраняет аутентифицированную ревизию и хеш критического состояния.
     def seal(self, revision):
         digest = self.snapshot()
         signature = self.mac(b'critical\0', struct.pack('!Q', revision) + digest)
         self.db.execute('INSERT OR REPLACE INTO critical VALUES (1, ?, ?, ?)',
                         (revision, digest, signature))
 
+    # Проверяет подпись ревизии и совпадение снимка с содержимым БД.
     def verify_critical(self):
         row = self.db.execute('SELECT revision, digest, mac FROM critical').fetchone()
         if row is None:
@@ -170,6 +184,7 @@ class Store:
         self.check_mac(digest, self.snapshot())
         return revision, digest
 
+    # Создаёт одноразовый токен регистрации или восстановления.
     def issue(self, device=0):
         with self.transaction():
             revision, _ = self.verify_critical()
@@ -186,10 +201,12 @@ class Store:
             self._audit('token_issued', 'admin', device or None)
         return token
 
+    # Помечает токен погашенным и пересчитывает его HMAC.
     def _consume(self, digest, purpose, expires, device):
         self.db.execute('UPDATE tokens SET used=1, device=?, mac=? WHERE digest=?',
                         (device, self.token_mac(digest, purpose, expires, 1, device), digest))
 
+    # Атомарно регистрирует или восстанавливает устройство и погашает токен.
     def register(self, token):
         with self.transaction():
             revision, _ = self.verify_critical()
@@ -229,6 +246,7 @@ class Store:
             self._audit('recovered' if purpose else 'registered', 'device', device)
         return device, key
 
+    # Меняет статус доверия и завершает сессии при блокировке или отзыве.
     def change_status(self, device, status):
         with self.transaction():
             revision, _ = self.verify_critical()
@@ -250,12 +268,14 @@ class Store:
             self.seal(revision + 1)
             self._audit(status.lower(), 'admin', device)
 
+    # Открывает запись сессии для активного устройства.
     def open_session(self, device):
         with self.transaction():
             if self.key_for(device) is None:
                 raise FrameError(Error.AUTHENTICATION_FAILED)
             return self.db.execute('INSERT INTO sessions(device) VALUES (?)', (device,)).lastrowid
 
+    # Проверяет действительность сессии и возвращает идентификатор устройства.
     def check_session(self, sid):
         row = self.db.execute('SELECT device FROM sessions WHERE id=? AND ended IS NULL',
                               (sid,)).fetchone()
@@ -266,20 +286,24 @@ class Store:
             raise FrameError(Error.ACCESS_REVOKED)
         return row[0]
 
+    # Отмечает сессию завершённой, а ожидающие команды — с неизвестным исходом.
     def _end(self, sid):
         self.db.execute('UPDATE sessions SET ended=? WHERE id=? AND ended IS NULL', (milliseconds(), sid))
         self.db.execute("UPDATE commands SET outcome='unknown' WHERE session=? AND outcome='pending'",
                         (sid,))
 
+    # Завершает сессию и обновляет связанные команды в одной транзакции.
     def end_session(self, sid):
         with self.transaction():
             self._end(sid)
 
+    # Закрывает записи сессий, оставшиеся после предыдущего запуска.
     def reset_sessions(self):
         with self.transaction():
             for (sid,) in self.db.execute('SELECT id FROM sessions WHERE ended IS NULL').fetchall():
                 self._end(sid)
 
+    # Читает номер и хеш последнего события, перенесённого в архив.
     def audit_base(self):
         # Databases created before audit rotation have an implicit zero boundary.
         exists = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='audit_base'").fetchone()
@@ -289,6 +313,7 @@ class Store:
                 return row
         return 0, bytes(32)
 
+    # Сохраняет старые события в архиве перед удалением их из рабочей таблицы.
     def rotate_audit(self, identifier, base):
         if self.audit_archive is None:
             return
@@ -307,6 +332,7 @@ class Store:
             self.db.execute('INSERT OR REPLACE INTO audit_base VALUES (1, ?, ?)', (base, digest))
             self.db.execute('DELETE FROM security_events WHERE id <= ?', (base,))
 
+    # Добавляет событие в хеш-цепочку и при необходимости запускает ротацию.
     def _audit(self, event, actor, device):
         last = self.db.execute('SELECT id, digest FROM security_events ORDER BY id DESC LIMIT 1').fetchone()
         base = self.audit_base()
@@ -317,10 +343,12 @@ class Store:
         self.db.execute('INSERT INTO security_events VALUES (?, ?, ?, ?, ?, ?)', (*fields, digest))
         self.rotate_audit(identifier + 1, base[0])
 
+    # Записывает событие безопасности в отдельной транзакции.
     def audit(self, event, actor, device=None):
         with self.transaction():
             self._audit(event, actor, device)
 
+    # Проверяет сессию, квоту и кардинальность перед записью всего пакета.
     def save_telemetry(self, sid, timestamp, metrics, quota):
         with self.transaction():
             device = self.check_session(sid)
@@ -338,16 +366,19 @@ class Store:
                                 [(sid, device, str(timestamp), received, name, value)
                                  for name, value in metrics])
 
+    # Фиксирует команду в БД после проверки полномочий сессии.
     def add_command(self, sid, identifier, opcode, args):
         with self.transaction():
             self.check_session(sid)
             self.db.execute("INSERT INTO commands VALUES (?, ?, ?, ?, 'pending', NULL, NULL)",
                             (sid, identifier, opcode, canonical(*args)))
 
+    # Помечает ожидающую команду как завершённую с неизвестным исходом.
     def expire_command(self, sid, identifier):
         self.db.execute("""UPDATE commands SET outcome='unknown'
                            WHERE session=? AND id=? AND outcome='pending'""", (sid, identifier))
 
+    # Сохраняет обычный или первый запоздалый результат команды.
     def save_result(self, sid, identifier, status, fields, timely):
         with self.transaction():
             self.check_session(sid)
@@ -363,10 +394,12 @@ class Store:
                                 (result, sid, identifier))
 
 
+    # Формирует список последних событий аудита для консоли.
     def audit_listing(self):
         return '\n'.join(str(row) for row in self.db.execute(
             'SELECT id, timestamp, event, actor, device FROM security_events ORDER BY id DESC LIMIT 100'
         ))
 
+    # Формирует список устройств и их статусов для консоли.
     def device_listing(self):
         return '\n'.join(str(row) for row in self.db.execute('SELECT id, status FROM devices'))

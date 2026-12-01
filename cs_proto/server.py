@@ -21,6 +21,7 @@ from cs_proto.verifier import examine, manifest
 from cs_proto.wire import FrameError
 
 
+# Проверяет свежесть контрольной точки и отсутствие маркера сбоя.
 def require_checkpoint(config):
     checkpoint = Path(config['checkpoint'])
     if checkpoint.with_suffix('.failed').exists() or time.time() - checkpoint.stat().st_mtime > 65:
@@ -28,10 +29,12 @@ def require_checkpoint(config):
     return json.loads(checkpoint.read_text())
 
 
+# Принимает команды администратора из стандартного ввода.
 async def console(app, stop):
     lines = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
+    # Читает строки в отдельном потоке и передаёт их сетевому циклу.
     def read():
         pending = b''
         while data := os.read(sys.stdin.fileno(), 4096):
@@ -56,6 +59,7 @@ async def console(app, stop):
             print(str(exc), file=sys.stderr, flush=True)
 
 
+# Останавливает сервер и уведомляет администратора при сбое проверки целостности.
 async def monitor(app, config, stop):
     while True:
         await asyncio.sleep(1)
@@ -70,6 +74,7 @@ async def monitor(app, config, stop):
             return
 
 
+# Выделяет один поток для операций SQLite и дожидается его завершения.
 async def serve(store, config):
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix='sqlite') as executor:
         try:
@@ -78,7 +83,9 @@ async def serve(store, config):
             await asyncio.get_running_loop().run_in_executor(executor, lambda: None)
 
 
+# Запускает TCP-сервер, фоновые задачи и управляет их остановкой.
 async def serve_with_executor(store, config, executor):
+    # Печатает уведомление в потоке ошибок локальной консоли.
     def notify(message):
         print(message, file=sys.stderr, flush=True)
 
@@ -91,6 +98,7 @@ async def serve_with_executor(store, config, executor):
     stop = asyncio.Event()
     tasks = [asyncio.create_task(app.work()), asyncio.create_task(console(app, stop)),
              asyncio.create_task(monitor(app, config, stop))]
+    # Обрабатывает очередь аудита и инициирует остановку при ошибке записи.
     async def audit_worker():
         try:
             await app.work_audit()
@@ -125,6 +133,7 @@ async def serve_with_executor(store, config, executor):
             await asyncio.gather(audit_task, return_exceptions=True)
 
 
+# Проверяет конфигурацию и запускает сервер либо инициализирует БД.
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('config', type=Path)

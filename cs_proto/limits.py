@@ -7,6 +7,7 @@ from cs_proto.wire import Error, FrameError
 
 
 class Admission:
+    # Создаёт отдельные окна попыток и временных блокировок для IP-адресов.
     def __init__(self, audit, clock=time.monotonic):
         self.audit = audit
         self.clock = clock
@@ -14,6 +15,7 @@ class Admission:
         self.registering = {}
         self.failing = {}
 
+    # Удаляет устаревшие попытки и истёкшие блокировки.
     def prune(self, now):
         for windows in (self.registering, self.failing):
             for ip, events in list(windows.items()):
@@ -25,13 +27,16 @@ class Admission:
             if now >= until:
                 del self.denied[ip]
 
+    # Проверяет, действует ли ограничение на вход с IP-адреса.
     def blocked(self, ip):
         return self.clock() < self.denied.get(ip, float('-inf'))
 
+    # Прерывает попытку входа с временно заблокированного IP.
     def check(self, ip):
         if self.blocked(ip):
             raise FrameError(Error.RATE_LIMIT_EXCEEDED)
 
+    # Обновляет нужное скользящее окно и блокирует IP при превышении порога.
     def record(self, ip, *, registration=False):
         self.check(ip)
         now = self.clock()

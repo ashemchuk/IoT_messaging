@@ -15,6 +15,7 @@ from cs_proto.audit_archive import archive_directory, read_segments
 from cs_proto.store import IntegrityError, Store, canonical, read_secret
 
 
+# Составляет эталонный список абсолютных путей и SHA-256 файлов.
 def manifest(paths):
     result = {}
     for path in paths:
@@ -23,6 +24,7 @@ def manifest(paths):
     return result
 
 
+# Атомарно заменяет JSON-файл контрольных данных.
 def write_json(path, value):
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
@@ -32,6 +34,7 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+# Проверяет критическое состояние и целостность архива и рабочей части аудита.
 def examine(database, integrity, previous, archive=None):
     store = Store.__new__(Store)
     store.integrity = integrity
@@ -68,6 +71,7 @@ def examine(database, integrity, previous, archive=None):
         store.db.close()
 
 
+# Сверяет защищённые файлы и обновляет контрольную точку после успешной проверки.
 def check(manifest_path, checkpoint_path, database, integrity, archive=None):
     expected = json.loads(manifest_path.read_text())
     if not expected or manifest(Path(path) for path in expected) != expected:
@@ -77,6 +81,7 @@ def check(manifest_path, checkpoint_path, database, integrity, archive=None):
     write_json(checkpoint_path, result)
 
 
+# Запускает создание манифеста или проверку с выбранной периодичностью.
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='operation', required=True)

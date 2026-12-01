@@ -9,11 +9,13 @@ from cs_proto.store import IntegrityError
 from cs_proto.wire import Error, FrameError, Kind, encode, receive, validate
 
 
+# Вычисляет HMAC по идентификатору устройства и одноразовому вызову.
 def proof(key, identifier, nonce):
     return hmac.digest(key, b'IOT-AUTH-V1' + identifier.to_bytes(4, 'big') + nonce, 'sha256')
 
 
 class Session:
+    # Создаёт состояние соединения, команд, активности и лимита сообщений.
     def __init__(self, app, reader, writer, ip):
         self.app = app
         self.reader = reader
@@ -27,18 +29,22 @@ class Session:
         self.pong = None
         self.tokens = 20
 
+    # Отправляет бинарный кадр с ограничением времени записи.
     async def send(self, kind, payload=b''):
         self.writer.write(encode(kind, payload))
         async with asyncio.timeout(10):
             await self.writer.drain()
 
+    # Передаёт однобайтовый код ошибки протокола.
     async def error(self, code):
         await self.send(Kind.ERROR, bytes([code]))
 
+    # Читает и проверяет кадр на этапе регистрации или аутентификации.
     async def expect(self, *allowed):
         kind, payload = await receive(self.reader, self.loop.time() + 10, stage_timeout=True)
         return kind, validate(kind, payload, allowed)
 
+    # Обрабатывает регистрацию и проверяет HMAC перед открытием активной сессии.
     async def authenticate(self):
         kind, value = await self.expect(Kind.REGISTER, Kind.HELLO)
         self.app.check_login(self.ip)
@@ -74,6 +80,7 @@ class Session:
             await self.app.audit('auth_success', self.ip, identifier)
             await self.send(Kind.AUTH_OK)
 
+    # Принимает рабочие сообщения и следит за дедлайном ответа на PING.
     async def exchange(self):
         activity = self.loop.time()
         self.refill = activity
@@ -110,6 +117,7 @@ class Session:
                     continue
             activity = now
 
+    # Проверяет полномочия сессии и списывает токен из бюджета сообщений.
     async def authorize_message(self, now):
         await self.app.database(self.app.store.check_session, self.sid)
         self.tokens = min(20, self.tokens + (now - self.refill) * 10)
@@ -118,6 +126,7 @@ class Session:
             raise FrameError(Error.RATE_LIMIT_EXCEEDED)
         self.tokens -= 1
 
+    # Сообщает об отзыве доступа и закрывает соединение.
     async def revoke(self):
         try:
             await self.error(Error.ACCESS_REVOKED)
@@ -126,6 +135,7 @@ class Session:
         finally:
             self.writer.close()
 
+    # Управляет жизненным циклом сессии и обрабатывает ошибки обмена.
     async def run(self):
         try:
             await self.authenticate()

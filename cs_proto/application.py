@@ -10,6 +10,7 @@ from cs_proto.session import Session
 from cs_proto.wire import Error, FrameError, Kind, command, encode, pack_command
 
 
+# Проверяет диапазоны и допустимые значения известных метрик.
 def valid_metrics(metrics):
     for name, value in metrics:
         if name == 'mode' and value not in ('normal', 'sleep'):
@@ -26,6 +27,7 @@ def valid_metrics(metrics):
 
 
 class Application:
+    # Настраивает очереди, лимиты и состояние активных сессий.
     def __init__(self, store, *, queue_size=32, quota=100_000, executor=None, notify=print):
         if queue_size < 1 or quota < 1:
             raise ValueError('queue capacity and quota must be positive')
@@ -42,26 +44,32 @@ class Application:
         self.queue = asyncio.Queue(queue_size)
         self.quota = quota
 
+    # Создаёт сессию для принятого соединения и запускает её обработку.
     async def handle(self, reader, writer, ip):
         await Session(self, reader, writer, ip).run()
 
+    # Проверяет, разрешены ли новые попытки входа с этого IP.
     def check_login(self, ip):
         self.admission.check(ip)
 
+    # Выполняет операцию SQLite в настроенном рабочем потоке.
     async def database(self, operation, *args):
         if self.executor is None:
             return operation(*args)
         return await asyncio.get_running_loop().run_in_executor(self.executor, partial(operation, *args))
 
+    # Сохраняет событие безопасности через слой доступа к БД.
     async def audit(self, event, actor, device=None):
         await self.database(self.store.audit, event, actor, device)
 
+    # Ставит транспортное событие в очередь или учитывает его в счётчике переполнения.
     def queue_audit(self, event, ip):
         try:
             self.audit_queue.put_nowait((event, ip))
         except asyncio.QueueFull:
             self.audit_overflow += 1
 
+    # Записывает транспортные события и суммарный счётчик переполнения.
     async def work_audit(self):
         while True:
             event, ip = await self.audit_queue.get()
@@ -74,6 +82,7 @@ class Application:
             finally:
                 self.audit_queue.task_done()
 
+    # Учитывает попытку входа или регистрации и журналирует срабатывание ограничения.
     async def record_attempt(self, ip, *, registration=False):
         self.admission.check(ip)
         try:
@@ -82,10 +91,12 @@ class Application:
             await self.audit('ip_restricted', ip)
             raise
 
+    # Регистрирует неудачную аутентификацию и обновляет лимит попыток.
     async def auth_failure(self, ip):
         await self.audit('auth_failure', ip)
         await self.record_attempt(ip)
 
+    # Сохраняет телеметрию из очереди и возвращает результат ожидающей сессии.
     async def work(self):
         while True:
             sid, value, completion = await self.queue.get()
@@ -100,6 +111,7 @@ class Application:
             finally:
                 self.queue.task_done()
 
+    # Проверяет значения и принимает пакет телеметрии в очередь записи.
     async def telemetry(self, session, value):
         if not valid_metrics(value[1]):
             return False
@@ -110,24 +122,29 @@ class Application:
             raise FrameError(Error.RESOURCE_LIMIT_EXCEEDED) from None
         return await completion
 
+    # Запускает задачу обработки истёкшего срока команды из колбэка таймера.
     def schedule_expiry(self, session, identifier):
         task = asyncio.create_task(self.expire(session, identifier))
         self.command_tasks.add(task)
         task.add_done_callback(self.command_tasks.discard)
 
+    # Сериализует обработку тайм-аута команды с изменениями состояния сессии.
     async def expire(self, session, identifier):
         async with self.state_lock:
             await self.expire_locked(session, identifier)
 
+    # Под блокировкой переводит ожидающую команду с истёкшим сроком в неизвестный исход.
     async def expire_locked(self, session, identifier):
         if session.pending is not None and session.pending[0] == identifier:
             await self.database(self.store.expire_command, session.sid, identifier)
             session.pending = None
 
+    # Защищает отправку команды от одновременного изменения состояния сессии.
     async def send_command(self, device, opcode, args):
         async with self.state_lock:
             return await self.send_command_locked(device, opcode, args)
 
+    # Проверяет доступность устройства, сохраняет команду и запускает таймер ответа.
     async def send_command_locked(self, device, opcode, args):
         session = self.active.get(device)
         if session is None or session.writer.is_closing():
@@ -152,6 +169,7 @@ class Application:
         session.pending = identifier, deadline, timer
         return str(identifier)
 
+    # Под блокировкой сохраняет своевременный или первый запоздалый результат.
     async def result_locked(self, session, value, now):
         identifier, status, fields = value
         pending = session.pending
@@ -162,6 +180,7 @@ class Application:
             pending[2].cancel()
             session.pending = None
 
+    # Отменяет таймер, завершает сессию в БД и удаляет её из списка активных.
     async def end_session(self, session):
         async with self.state_lock:
             if session.pending is not None:
@@ -173,6 +192,7 @@ class Application:
                 if self.active.get(session.device) is session:
                     del self.active[session.device]
 
+    # Разбирает команду локальной консоли и возвращает результат администратору.
     async def admin(self, words):
         action, *args = words
         if action == 'issue' and len(args) <= 1:

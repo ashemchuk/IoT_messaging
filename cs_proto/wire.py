@@ -39,6 +39,7 @@ class Error(IntEnum):
 
 
 class FrameError(Exception):
+    # Хранит код ошибки или признак закрытия без ответа.
     def __init__(self, code):
         self.code = code
         super().__init__(code.name if code is not None else 'silent close')
@@ -57,12 +58,14 @@ CLIENT = {Kind.REGISTER, Kind.HELLO, Kind.AUTH, Kind.TELEMETRY,
 SERVER = set(Kind) - CLIENT | {Kind.ERROR}
 
 
+# Собирает заголовок и полезную нагрузку в один бинарный кадр.
 def encode(kind, payload=b''):
     if len(payload) > 1024:
         raise ValueError('payload exceeds frame limit')
     return HEADER.pack(1, kind, len(payload)) + payload
 
 
+# Читает кадр до дедлайна и проверяет версию, размер и тип.
 async def receive(reader, deadline=None, *, first=None, stage_timeout=False):
     loop = asyncio.get_running_loop()
     if first is None:
@@ -93,16 +96,19 @@ async def receive(reader, deadline=None, *, first=None, stage_timeout=False):
         raise FrameError(Error.UNKNOWN_TYPE) from None
 
 
+# Завершает структурную проверку ошибкой при нарушении условия.
 def _require(condition):
     if not condition:
         raise FrameError(Error.INVALID_PAYLOAD)
 
 
+# Проверяет и декодирует поле с печатными символами ASCII.
 def _ascii(field):
     _require(all(32 <= byte <= 126 for byte in field))
     return field.decode('ascii')
 
 
+# Разбирает поля с префиксом длины и проверяет допустимую кодировку.
 def _fields(payload, offset, count, *, custom=False):
     values = []
     for _ in range(count):
@@ -125,6 +131,7 @@ def _fields(payload, offset, count, *, custom=False):
     return values
 
 
+# Извлекает время измерения и список метрик из пакета телеметрии.
 def telemetry(payload):
     timestamp, count = struct.unpack_from('!QB', payload)
     _require(1 <= count <= 32)
@@ -144,6 +151,7 @@ def telemetry(payload):
     return timestamp, metrics
 
 
+# Разбирает идентификатор, код и поля команды или результата.
 def command(payload, *, result=False):
     identifier, opcode, count = struct.unpack_from('!IBB', payload)
     _require(identifier != 0 and count <= 16)
@@ -154,6 +162,7 @@ def command(payload, *, result=False):
     return identifier, opcode, _fields(payload, 6, count, custom=custom)
 
 
+# Кодирует идентификатор, код и ASCII-поля команды или результата.
 def pack_command(identifier, opcode, fields=()):
     encoded = [field.encode('ascii') for field in fields]
     return struct.pack('!IBB', identifier, opcode, len(encoded)) + b''.join(
@@ -161,6 +170,7 @@ def pack_command(identifier, opcode, fields=()):
     )
 
 
+# Проверяет направление, состояние сессии, размер и структуру сообщения.
 def validate(kind, payload, allowed, *, from_client=True, issued=0):
     if kind == Kind.ERROR:
         if not from_client and kind in allowed and payload == bytes([Error.INVALID_TELEMETRY]):

@@ -11,6 +11,7 @@ from tls_fixture import TLSFixture
 
 
 class LimitsTests(TLSFixture):
+    # Проверяет ограничения по IP и сохранение действующей сессии после их срабатывания.
     async def test_DT1_DT2_ip_gate_preserves_live_session(self):
         live = await self.device()
         identifier = await live.authenticate(self.store.issue())
@@ -41,6 +42,7 @@ class LimitsTests(TLSFixture):
                 unblocked.writer.close()
         self.assertIn(identifier, self.app.active)
 
+    # Проверяет расход и пополнение бюджета входящих сообщений.
     async def test_DT4_token_bucket_and_refill(self):
         loop = asyncio.get_running_loop()
         actual = loop.time
@@ -61,6 +63,7 @@ class LimitsTests(TLSFixture):
             await device.send(Kind.TELEMETRY, payload)
             await self.assert_error_and_eof(device, Error.RATE_LIMIT_EXCEEDED)
 
+    # Проверяет отказ ровно на 21-м сообщении при остановленном пополнении.
     async def test_DT4_message_21_is_rejected_without_refill(self):
         device = await self.device()
         identifier = await device.authenticate(self.store.issue())
@@ -77,10 +80,12 @@ class LimitsTests(TLSFixture):
             await self.assert_error_and_eof(device, Error.RATE_LIMIT_EXCEEDED)
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone(), (60,))
 
+    # Проверяет общие лимиты соединений и TLS-рукопожатий с разных loopback-адресов.
     async def test_DT6_DT7_admission_with_real_loopback_connections(self):
         from cs_proto.client import client_context
         from cs_proto.transport import server_context
 
+        # Удерживает принятое соединение открытым до завершения чтения.
         async def handler(reader, *_):
             await reader.read()
 
@@ -126,11 +131,13 @@ class LimitsTests(TLSFixture):
                     await asyncio.gather(*tasks, return_exceptions=True)
                     await listener.wait_closed()
 
+    # Проверяет квоту строк и сохранение лимита имён метрик при переподключении.
     async def test_DT8_DT10_telemetry_limits_over_tls(self):
         device = await self.device()
         identifier = await device.authenticate(self.store.issue())
         self.app.quota = 64
 
+        # Формирует пакет с заданными именами метрик и отправляет его по TLS.
         async def send(device, names):
             fields = b''.join(bytes([len(name), 1]) + name + b'1' for name in names)
             await device.send(Kind.TELEMETRY, struct.pack('!QB', 0, len(names)) + fields)
@@ -150,6 +157,7 @@ class LimitsTests(TLSFixture):
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 64)
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM metric_names').fetchone()[0], 64)
 
+    # Проверяет, что пакет занимает последнее свободное место в очереди.
     async def test_DT9_queue_accepts_final_slot(self):
         from types import SimpleNamespace
 
@@ -175,16 +183,19 @@ class LimitsTests(TLSFixture):
             first.cancel()
             await asyncio.gather(first, return_exceptions=True)
 
+    # Проверяет дедлайны TLS, чтения кадров и ожидания PONG.
     async def test_DT3_DT11_DT12_DT13_DT14_deadlines(self):
         loop = asyncio.get_running_loop()
         monotonic = loop.time
         offset = [0]
 
+        # Продвигает тестовые часы и даёт таймерам обработать истечение срока.
         async def advance(seconds):
             await asyncio.sleep(0.02)
             offset[0] += seconds
             await asyncio.sleep(0.02)
 
+        # Проверяет закрытие соединения без кадра ERROR.
         async def silent(device):
             async with asyncio.timeout(2):
                 self.assertEqual(await device.reader.read(), b'')
@@ -232,6 +243,7 @@ class LimitsTests(TLSFixture):
             finally:
                 writer.close()
 
+    # Проверяет, что пятое соединение с IP принимается, а шестое отклоняется.
     async def test_DT5_fifth_live_connection_is_admitted(self):
         devices = [await self.device() for _ in range(5)]
         with self.assertRaises(OSError):
@@ -239,6 +251,7 @@ class LimitsTests(TLSFixture):
         await devices[-1].send(Kind.REGISTER, bytes(16))
         await self.assert_error_and_eof(devices[-1], Error.REGISTRATION_FAILED)
 
+    # Проверяет код ошибки и разрыв соединения при переполнении очереди.
     async def test_DT9_queue_overflow_errors_and_closes_connection(self):
         first = await self.device(filename='first.bin')
         second = await self.device(filename='second.bin')

@@ -10,6 +10,7 @@ from tls_fixture import TLSFixture
 
 
 class ProtocolTests(TLSFixture):
+    # Проверяет коды и закрытие при недопустимом первом кадре.
     async def test_PT1_PT2_PT4_PT6_PT17_PT18_invalid_first_frame(self):
         for kind, payload, code in [
             (Kind.TELEMETRY, struct.pack('!QBBB', 0, 1, 1, 1) + b'x1', Error.INVALID_STATE),
@@ -25,6 +26,7 @@ class ProtocolTests(TLSFixture):
                 await device.send(kind, payload)
                 await self.assert_error_and_eof(device, code)
 
+    # Проверяет закрытие без ответа при неподдерживаемой версии, размере или неверном ERROR.
     async def test_PT5_PT7_PT11_silent_close(self):
         for frame in (bytes.fromhex('02200000'), bytes.fromhex('01300401'),
                       encode(Kind.ERROR, b'\x10'), encode(Kind.ERROR)):
@@ -34,6 +36,7 @@ class ProtocolTests(TLSFixture):
                 async with asyncio.timeout(2):
                     self.assertEqual(await device.reader.read(), b'')
 
+    # Проверяет структуру и допустимость сообщений в активной сессии.
     async def test_PT3_PT8_PT9_PT10_PT12_PT13_PT21_active_validation(self):
         metric = struct.pack('!QB', 0, 1)
         result = struct.pack('!I', 1)
@@ -65,6 +68,7 @@ class ProtocolTests(TLSFixture):
                 await device.send(kind, payload)
                 await self.assert_error_and_eof(device, code)
 
+    # Проверяет доступность сервера и отсутствие необработанных ошибок после случайных данных.
     async def test_PT16_arbitrary_bytes_do_not_stop_listener(self):
         from random import Random
 
@@ -87,6 +91,7 @@ class ProtocolTests(TLSFixture):
         finally:
             loop.set_exception_handler(prior)
 
+    # Проверяет, что результат ровно в момент дедлайна считается запоздалым.
     async def test_PT23_result_at_exact_deadline_is_late(self):
         device = await self.device()
         identifier = await device.authenticate(self.store.issue())
@@ -110,6 +115,7 @@ class ProtocolTests(TLSFixture):
         self.assertEqual(await self.app.admin(['mode', str(identifier), 'normal']), '2')
         self.assertEqual((await device.next({Kind.COMMAND}))[1][0], 2)
 
+    # Проверяет BUSY, тайм-аут, запоздалые ответы и повторы команд по TLS.
     async def test_PT22_PT23_PT24_command_lifecycle(self):
         device = await self.device()
         identifier = await device.authenticate(self.store.issue())
@@ -136,7 +142,9 @@ class ProtocolTests(TLSFixture):
                        (2, 'reported', b'[0,[]]', None)])
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM sensor_data').fetchone()[0], 6)
 
+    # Проверяет порядок регистрации и входа клиента и его ответы на COMMAND и PING.
     async def test_PT25_client_order_and_heartbeat(self):
+        # Имитирует сервер и сверяет порядок обмена со стороны клиента.
         async def endpoint(reader, writer, token):
             try:
                 kind, payload = await receive(reader)
@@ -165,6 +173,7 @@ class ProtocolTests(TLSFixture):
         for token in (secrets.token_bytes(16), None):
             handlers = []
 
+            # Запускает тестовый обработчик для нового соединения.
             def accept(reader, writer):
                 handlers.append(asyncio.create_task(endpoint(reader, writer, token)))
 
@@ -181,6 +190,7 @@ class ProtocolTests(TLSFixture):
                     await handlers[0]
                 writer.close()
 
+    # Проверяет приём текста ошибки длиной ровно 128 байт UTF-8.
     async def test_PT21_custom_error_allows_128_utf8_bytes(self):
         device = await self.device()
         identifier = await device.authenticate(self.store.issue())

@@ -13,12 +13,14 @@ from cs_proto.session import proof
 from cs_proto.wire import FrameError, Kind, encode, pack_command, receive, validate
 
 
+# Создаёт TLS-контекст клиента с указанным сертификатом доверия.
 def client_context(ca):
     context = ssl.create_default_context(cafile=ca)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     return context
 
 
+# Атомарно заменяет локальный файл учётных данных.
 def save_credentials(path, payload):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
@@ -30,6 +32,7 @@ def save_credentials(path, payload):
 
 
 class Device:
+    # Хранит параметры подключения и начальные настройки виртуального устройства.
     def __init__(self, reader, writer, credentials):
         self.reader = reader
         self.writer = writer
@@ -37,10 +40,12 @@ class Device:
         self.interval = 5
         self.mode = 'normal'
 
+    # Записывает кадр в соединение и ждёт освобождения буфера отправки.
     async def send(self, kind, payload=b''):
         self.writer.write(encode(kind, payload))
         await self.writer.drain()
 
+    # Принимает и проверяет кадр, при ошибке соблюдая правила ответа протокола.
     async def next(self, allowed, deadline=None):
         try:
             kind, payload = await receive(self.reader, deadline)
@@ -51,10 +56,12 @@ class Device:
             raise
         return kind, value
 
+    # Ожидает сообщение указанного типа в пределах тайм-аута.
     async def expect(self, kind):
         _, value = await self.next({kind}, asyncio.get_running_loop().time() + 10)
         return value
 
+    # Регистрируется при наличии токена и подтверждает владение ключом.
     async def authenticate(self, token=None):
         if token is not None:
             await self.send(Kind.REGISTER, token)
@@ -72,6 +79,7 @@ class Device:
         await self.expect(Kind.AUTH_OK)
         return identifier
 
+    # Применяет настройки виртуального устройства и отправляет результат команды.
     async def execute(self, identifier, opcode, args):
         status = 0
         if opcode == 1:
@@ -88,6 +96,7 @@ class Device:
             status = 1
         await self.send(Kind.COMMAND_RESULT, pack_command(identifier, status))
 
+    # Формирует и отправляет пакет с виртуальными показаниями и текущим режимом.
     async def report(self):
         metrics = [(b'temperature', b'23.5'), (b'humidity', b'40'), (b'mode', self.mode.encode())]
         payload = struct.pack('!QB', time.time_ns() // 1_000_000, len(metrics))
@@ -95,6 +104,7 @@ class Device:
             payload += bytes([len(name), len(value)]) + name + value
         await self.send(Kind.TELEMETRY, payload)
 
+    # Отправляет телеметрию по расписанию и обрабатывает команды и проверки активности.
     async def run(self):
         loop = asyncio.get_running_loop()
         incoming = asyncio.create_task(self.next({Kind.PING, Kind.COMMAND, Kind.ERROR}))
@@ -121,6 +131,7 @@ class Device:
             await asyncio.gather(incoming, return_exceptions=True)
 
 
+# Устанавливает TLS-соединение и запускает рабочий обмен после аутентификации.
 async def connect(args, token):
     reader, writer = await asyncio.open_connection(
         args.host, args.port, ssl=client_context(args.ca), server_hostname=args.name,
@@ -135,6 +146,7 @@ async def connect(args, token):
         writer.close()
 
 
+# Разбирает параметры запуска и при регистрации запрашивает токен без эха.
 def main():
     import getpass
 

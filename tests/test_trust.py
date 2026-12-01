@@ -7,6 +7,7 @@ from tls_fixture import TLSFixture
 
 
 class TrustTests(TLSFixture):
+    # Проверяет блокировку, отзыв и восстановление доступа с тем же идентификатором.
     async def test_TR2_TR3_TR4_TR5_TR6_TR7_TR8_TR11_TR15_recovery_lifecycle(self):
         original = await self.device()
         identifier = await original.authenticate(self.store.issue())
@@ -57,6 +58,7 @@ class TrustTests(TLSFixture):
         fresh.credentials.chmod(0o600)
         self.assertEqual(await fresh.authenticate(), identifier)
 
+    # Проверяет, что отказы аутентификации и разрыв связи не меняют статус доверия.
     async def test_TR9_TR10_failed_logins_and_disconnect_preserve_status(self):
         device = await self.device()
         identifier = await device.authenticate(self.store.issue())
@@ -71,6 +73,7 @@ class TrustTests(TLSFixture):
         await device.writer.wait_closed()
         self.assertEqual(self.store.device(identifier)[0], 'ACTIVE')
 
+    # Проверяет восстановление после потери ответа на уже зафиксированную регистрацию.
     async def test_TR12_undelivered_registration_is_recoverable(self):
         token = self.store.issue()
         device = await self.device()
@@ -91,6 +94,7 @@ class TrustTests(TLSFixture):
         device = await self.device()
         self.assertEqual(await device.authenticate(recovery), identifier)
 
+    # Проверяет, что отзыв отменяет отложенную запись, сохраняя прежние показания.
     async def test_TR13_queued_write_cannot_survive_revocation(self):
         device = await self.device()
         identifier = await device.authenticate(self.store.issue())
