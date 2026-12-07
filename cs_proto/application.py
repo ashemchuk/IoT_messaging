@@ -3,11 +3,15 @@
 import asyncio
 from decimal import Decimal, InvalidOperation
 from functools import partial
+import logging
 import secrets
 
 from cs_proto.limits import Admission
 from cs_proto.session import Session
 from cs_proto.wire import Error, FrameError, Kind, command, encode, pack_command
+
+
+logger = logging.getLogger(__name__)
 
 
 # Проверяет диапазоны и допустимые значения известных метрик.
@@ -75,10 +79,12 @@ class Application:
             event, ip = await self.audit_queue.get()
             try:
                 await self.audit(event, ip)
+                logger.info('server transport %s peer=%s', event, ip)
                 if self.audit_overflow:
                     missed = self.audit_overflow
                     self.audit_overflow = 0
                     await self.audit('transport_audit_coalesced', str(missed))
+                    logger.warning('server transport events coalesced count=%s', missed)
             finally:
                 self.audit_queue.task_done()
 
@@ -137,6 +143,7 @@ class Application:
     async def expire_locked(self, session, identifier):
         if session.pending is not None and session.pending[0] == identifier:
             await self.database(self.store.expire_command, session.sid, identifier)
+            session.log('command timed out', detail=f'command_id={identifier}')
             session.pending = None
 
     # Защищает отправку команды от одновременного изменения состояния сессии.
@@ -164,6 +171,13 @@ class Application:
         await self.database(self.store.add_command, session.sid, identifier, opcode, args)
         session.issued = identifier
         session.writer.write(encode(Kind.COMMAND, payload))
+        detail = f'command_id={identifier} opcode=0x{opcode:02x}'
+        if len(args) == 1:
+            if opcode == 1 and args[0].isdigit() and 1 <= int(args[0]) <= 3600:
+                detail += f' interval_seconds={int(args[0])}'
+            if opcode == 2 and args[0] in ('normal', 'sleep'):
+                detail += f' mode={args[0]}'
+        session.log('TX COMMAND queued', detail=detail)
         deadline = session.loop.time() + 10
         timer = session.loop.call_at(deadline, self.schedule_expiry, session, identifier)
         session.pending = identifier, deadline, timer
@@ -196,12 +210,19 @@ class Application:
     async def admin(self, words):
         action, *args = words
         if action == 'issue' and len(args) <= 1:
-            return (await self.database(self.store.issue, int(args[0]) if args else 0)).hex()
+            device = int(args[0]) if args else 0
+            token = await self.database(self.store.issue, device)
+            if device:
+                logger.info('server admin issued recovery token device_id=%s', device)
+            else:
+                logger.info('server admin issued registration token')
+            return token.hex()
         if action in ('block', 'unblock', 'revoke') and len(args) == 1:
             device = int(args[0])
             status = {'block': 'BLOCKED', 'unblock': 'ACTIVE', 'revoke': 'REVOKED'}[action]
             async with self.state_lock:
                 await self.database(self.store.change_status, device, status)
+                logger.info('server admin changed device status device_id=%s status=%s', device, status)
                 if status != 'ACTIVE' and device in self.active:
                     await self.active[device].revoke()
             return status

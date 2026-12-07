@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import shlex
@@ -19,6 +20,9 @@ from cs_proto.store import IntegrityError, Store, read_secret
 from cs_proto.transport import Transport, server_context
 from cs_proto.verifier import examine, manifest
 from cs_proto.wire import FrameError
+
+
+logger = logging.getLogger('cs_proto.server')
 
 
 # Проверяет свежесть контрольной точки и отсутствие маркера сбоя.
@@ -54,7 +58,10 @@ async def console(app, stop):
                 stop.set()
                 return
             if words:
-                print(await app.admin(words), flush=True)
+                result = await app.admin(words)
+                if result in ('BUSY', 'OFFLINE', 'ID_EXHAUSTED'):
+                    logger.info('server command request declined reason=%s', result)
+                print(result, flush=True)
         except (ValueError, FrameError, IntegrityError) as exc:
             print(str(exc), file=sys.stderr, flush=True)
 
@@ -66,7 +73,7 @@ async def monitor(app, config, stop):
         try:
             require_checkpoint(config)
         except (OSError, ValueError, IntegrityError) as exc:
-            print(f'Integrity check failed: {exc}', file=sys.stderr, flush=True)
+            logger.error('server Integrity check failed: %r', exc)
             try:
                 await app.audit('verifier_failure', 'system')
             finally:
@@ -87,7 +94,7 @@ async def serve(store, config):
 async def serve_with_executor(store, config, executor):
     # Печатает уведомление в потоке ошибок локальной консоли.
     def notify(message):
-        print(message, file=sys.stderr, flush=True)
+        logger.warning('server %s', message)
 
     app = Application(store, queue_size=config.get('queue_size', 32),
                       quota=config.get('telemetry_quota', 100_000),
@@ -109,11 +116,13 @@ async def serve_with_executor(store, config, executor):
 
     audit_task = asyncio.create_task(audit_worker())
     async with listener:
-        print(f'Listening on {listener.sockets[0].getsockname()}', flush=True)
+        host, port, *_ = listener.sockets[0].getsockname()
+        logger.info('server Listening on host=%s port=%s', host, port)
         try:
             await stop.wait()
         finally:
             listener.close()
+            logger.info('server listener stopped')
             tasks.extend(transport.tasks)
             for task in tasks:
                 task.cancel()
@@ -139,6 +148,11 @@ def main():
     parser.add_argument('config', type=Path)
     parser.add_argument('--init', action='store_true', help='initialize the database before verification')
     args = parser.parse_args()
+    logging.basicConfig(
+        level=logging.INFO,
+        format='[LOG] [%(asctime)s] [%(message)s]',
+        datefmt='%H:%M:%S',
+    )
     os.umask(0o027)
     config = json.loads(args.config.read_text())
     integrity = read_secret(config['integrity_key'])

@@ -1,9 +1,73 @@
 package iot.protocol
 
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.*
 import org.junit.Test
 
 class WorkingExchangeTest {
+    @Test
+    fun `edited readings are encoded and reported in the sent event`() {
+        val channel = Channel(Frame(0x60, byteArrayOf(0x22)))
+        val readings = SensorReadings.parse("-7,25", "82.5")
+        val events = mutableListOf<ExchangeEvent>()
+
+        assertThrows(ServerRejection::class.java) {
+            WorkingExchange(channel, DeviceSettings(), wallTimeMillis = { 1L }, readings = { readings })
+                .run(events::add)
+        }
+
+        assertArrayEquals(
+            hex("0000000000000001030b0574656d70657261747572652d372e3235080468756d696469747938322e3504066d6f64656e6f726d616c"),
+            channel.sent.single().payload,
+        )
+        val event = events.single() as ExchangeEvent.TelemetrySent
+        assertEquals("-7.25", event.readings.temperature)
+        assertEquals("82.5", event.readings.humidity)
+    }
+
+    @Test
+    fun `editing during a working session changes the next scheduled packet`() {
+        val readings = AtomicReference(SensorReadings.DEFAULT)
+        val edited = SensorReadings.parse("32,5", "78,25")
+        val sent = CopyOnWriteArrayList<ByteArray>()
+        val secondPacket = CountDownLatch(1)
+        val channel = object : WorkingChannel {
+            private var received = 0
+
+            override fun readWorkingFrame(): Frame {
+                if (received++ == 0) {
+                    readings.set(edited)
+                    return command("0000000101010131")
+                }
+                check(secondPacket.await(5, TimeUnit.SECONDS)) { "No second telemetry packet" }
+                return Frame(0x60, byteArrayOf(0x22))
+            }
+
+            override fun send(type: Int, payload: ByteArray) {
+                if (type == 0x30) {
+                    sent.add(payload)
+                    if (sent.size == 2) secondPacket.countDown()
+                }
+            }
+
+            override fun close() {}
+        }
+        assertThrows(ServerRejection::class.java) {
+            WorkingExchange(channel, DeviceSettings(), readings = readings::get).run {}
+        }
+        assertArrayEquals(
+            hex("030b0474656d706572617475726532332e35080268756d6964697479343004066d6f64656e6f726d616c"),
+            sent[0].copyOfRange(8, sent[0].size),
+        )
+        assertArrayEquals(
+            hex("030b0474656d706572617475726533322e35080568756d696469747937382e323504066d6f64656e6f726d616c"),
+            sent[1].copyOfRange(8, sent[1].size),
+        )
+    }
+
     @Test
     fun `first telemetry precedes server messages and uses the profile encoding`() {
         val channel = Channel(Frame(0x60, byteArrayOf(0x22)))

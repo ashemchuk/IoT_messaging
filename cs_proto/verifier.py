@@ -4,6 +4,7 @@ import argparse
 import hashlib
 from itertools import chain
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import struct
@@ -13,6 +14,9 @@ import time
 
 from cs_proto.audit_archive import archive_directory, read_segments
 from cs_proto.store import IntegrityError, Store, canonical, read_secret
+
+
+logger = logging.getLogger('cs_proto.verifier')
 
 
 # Составляет эталонный список абсолютных путей и SHA-256 файлов.
@@ -79,6 +83,7 @@ def check(manifest_path, checkpoint_path, database, integrity, archive=None):
     previous = json.loads(checkpoint_path.read_text()) if checkpoint_path.exists() else None
     result = examine(database, integrity, previous, archive)
     write_json(checkpoint_path, result)
+    return result
 
 
 # Запускает создание манифеста или проверку с выбранной периодичностью.
@@ -96,17 +101,28 @@ def main():
     verify.add_argument('--archive-dir', type=Path)
     verify.add_argument('--watch', action='store_true')
     args = parser.parse_args()
+    logging.basicConfig(
+        level=logging.INFO,
+        format='[LOG] [%(asctime)s] [%(message)s]',
+        datefmt='%H:%M:%S',
+    )
     if args.operation == 'manifest':
-        write_json(args.output, manifest(args.files))
+        entries = manifest(args.files)
+        write_json(args.output, entries)
+        logger.info('verifier manifest written files=%s', len(entries))
         return
     failure = args.checkpoint.with_suffix('.failed')
     while True:
+        logger.info('verifier checking protected files, database and audit')
         try:
-            check(args.manifest, args.checkpoint, args.database, args.integrity, args.archive_dir)
+            result = check(args.manifest, args.checkpoint, args.database, args.integrity, args.archive_dir)
         except (OSError, ValueError, TypeError, KeyError, IntegrityError, sqlite3.DatabaseError,
                 struct.error) as exc:
             write_json(failure, {'error': str(exc)})
-            sys.exit(f'Integrity check failed: {exc}')
+            logger.error('verifier Integrity check failed: %r', exc)
+            sys.exit(1)
+        logger.info('verifier checkpoint updated revision=%s audit_events=%s',
+                    result['revision'], result['number'])
         if not args.watch:
             return
         time.sleep(60)

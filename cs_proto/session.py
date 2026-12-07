@@ -2,11 +2,15 @@
 
 import asyncio
 import hmac
+import logging
 import secrets
 import sqlite3
 
 from cs_proto.store import IntegrityError
 from cs_proto.wire import Error, FrameError, Kind, encode, receive, validate
+
+
+logger = logging.getLogger(__name__)
 
 
 # Вычисляет HMAC по идентификатору устройства и одноразовому вызову.
@@ -29,20 +33,30 @@ class Session:
         self.pong = None
         self.tokens = 20
 
+    def log(self, event, *, detail=''):
+        source = f'peer={self.ip}'
+        if self.device is not None:
+            source += f' device_id={self.device} session_id={self.sid}'
+        logger.info('server %s%s %s', event, f' {detail}' if detail else '', source)
+
     # Отправляет бинарный кадр с ограничением времени записи.
-    async def send(self, kind, payload=b''):
+    async def send(self, kind, payload=b'', *, detail=''):
         self.writer.write(encode(kind, payload))
         async with asyncio.timeout(10):
             await self.writer.drain()
+        self.log(f'TX {kind.name}', detail=detail)
 
     # Передаёт однобайтовый код ошибки протокола.
     async def error(self, code):
-        await self.send(Kind.ERROR, bytes([code]))
+        await self.send(Kind.ERROR, bytes([code]), detail=f'code={code.name}')
 
     # Читает и проверяет кадр на этапе регистрации или аутентификации.
     async def expect(self, *allowed):
         kind, payload = await receive(self.reader, self.loop.time() + 10, stage_timeout=True)
-        return kind, validate(kind, payload, allowed)
+        value = validate(kind, payload, allowed)
+        detail = f'claimed_device_id={value}' if kind == Kind.HELLO else ''
+        self.log(f'RX {kind.name}', detail=detail)
+        return kind, value
 
     # Обрабатывает регистрацию и проверяет HMAC перед открытием активной сессии.
     async def authenticate(self):
@@ -54,7 +68,8 @@ class Session:
             if credentials is None:
                 raise FrameError(Error.REGISTRATION_FAILED)
             identifier, key = credentials
-            await self.send(Kind.REGISTER_OK, identifier.to_bytes(4, 'big') + key)
+            await self.send(Kind.REGISTER_OK, identifier.to_bytes(4, 'big') + key,
+                            detail=f'issued_device_id={identifier}')
             _, value = await self.expect(Kind.HELLO)
             self.app.check_login(self.ip)
             if value != identifier:
@@ -108,13 +123,22 @@ class Session:
                 async with self.app.state_lock:
                     await self.authorize_message(now)
                     await self.app.result_locked(self, value, now)
+                    identifier, status, _ = value
+                    self.log('RX COMMAND_RESULT', detail=f'command_id={identifier} status=0x{status:02x}')
             else:
                 await self.authorize_message(now)
                 if kind == Kind.PONG:
                     self.pong = None
-                elif not await self.app.telemetry(self, value):
-                    await self.error(Error.INVALID_TELEMETRY)
-                    continue
+                    self.log('RX PONG')
+                else:
+                    _, metrics = value
+                    if not await self.app.telemetry(self, value):
+                        self.log('RX TELEMETRY rejected', detail=f'metrics={len(metrics)}')
+                        await self.error(Error.INVALID_TELEMETRY)
+                        continue
+                    preview = {name: reading for name, reading in metrics
+                               if name in ('temperature', 'humidity', 'mode')}
+                    self.log('RX TELEMETRY saved', detail=f'metrics={len(metrics)} readings={preview!r}')
             activity = now
 
     # Проверяет полномочия сессии и списывает токен из бюджета сообщений.
@@ -137,12 +161,14 @@ class Session:
 
     # Управляет жизненным циклом сессии и обрабатывает ошибки обмена.
     async def run(self):
+        self.log('TLS connection established')
         try:
             await self.authenticate()
             await self.exchange()
         except FrameError as exc:
-            await self.app.audit(exc.code.name if exc.code is not None else 'protocol_closed',
-                                 self.ip, self.device)
+            event = exc.code.name if exc.code is not None else 'protocol_closed'
+            self.log('protocol rejected exchange', detail=f'reason={event}')
+            await self.app.audit(event, self.ip, self.device)
             if exc.code is not None and not self.writer.is_closing():
                 try:
                     await self.error(exc.code)
@@ -166,3 +192,4 @@ class Session:
         finally:
             if self.sid is not None:
                 await self.app.end_session(self)
+            self.log('connection closed')

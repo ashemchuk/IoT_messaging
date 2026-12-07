@@ -4,7 +4,9 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.text.InputFilter
 import android.text.InputType
+import android.text.method.DigitsKeyListener
 import android.util.AtomicFile
 import android.util.Base64
 import android.view.View
@@ -20,6 +22,7 @@ import iot.protocol.DeviceSettings
 import iot.protocol.ExchangeEvent
 import iot.protocol.InvalidFrameException
 import iot.protocol.ReconnectPolicy
+import iot.protocol.SensorReadings
 import iot.protocol.ServerRejection
 import iot.protocol.TlsTransport
 import iot.protocol.WorkingExchange
@@ -58,6 +61,7 @@ class MainActivity : Activity() {
     private lateinit var lastCommand: TextView
     private lateinit var history: TextView
     private val historyLines = ArrayDeque<String>()
+    private val readings = AtomicReference(SensorReadings.DEFAULT)
     private var deviceSettings = DeviceSettings()
     private var sessionDevice: Pair<String, UInt>? = null
     private var selectedCertificate: X509Certificate? = null
@@ -148,6 +152,7 @@ class MainActivity : Activity() {
         deviceState = label(deviceStateText("normal", 5))
         telemetry = label("Телеметрия ещё не отправлена")
         lastCommand = label("Команд ещё не было")
+        buildReadingsEditor()
         login = button("Подключиться") { startConnection(register = false) }
         disconnect = button("Отключиться") {
             stopConnection()
@@ -169,6 +174,48 @@ class MainActivity : Activity() {
         }
         addView(history)
     }
+
+    private fun LinearLayout.buildReadingsEditor() {
+        lateinit var editor: LinearLayout
+        lateinit var toggle: Button
+        toggle = button("Изменить показания") {
+            val show = editor.visibility != View.VISIBLE
+            editor.visibility = if (show) View.VISIBLE else View.GONE
+            toggle.text = if (show) "Скрыть редактирование" else "Изменить показания"
+        }
+        editor = section().apply { visibility = View.GONE }
+        val temperature = editor.readingField("Температура, °C", readings.get().temperature, signed = true)
+        val humidity = editor.readingField("Влажность, %", readings.get().humidity, signed = false)
+        val feedback = editor.label("").apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            visibility = View.GONE
+        }
+        editor.button("Применить показания") {
+            val next = try {
+                SensorReadings.parse(temperature.text.toString(), humidity.text.toString())
+            } catch (_: IllegalArgumentException) {
+                feedback.text = "Допустимая температура от −100 до 150 °C, влажность от 0 до 100 %."
+                feedback.visibility = View.VISIBLE
+                return@button
+            }
+            readings.set(next)
+            temperature.setText(localDecimal(next.temperature))
+            humidity.setText(localDecimal(next.humidity))
+            getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(temperature.windowToken, 0)
+            feedback.text = "Показания применены. Будут отправлены в следующем пакете."
+            feedback.visibility = View.VISIBLE
+        }
+    }
+
+    private fun LinearLayout.readingField(label: String, value: String, signed: Boolean): EditText =
+        field(label, localDecimal(value)).apply {
+            keyListener = DigitsKeyListener.getInstance(if (signed) "0123456789.,-+" else "0123456789.,")
+            setRawInputType(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or
+                if (signed) InputType.TYPE_NUMBER_FLAG_SIGNED else 0)
+            filters = arrayOf(InputFilter.LengthFilter(32))
+        }
+
+    private fun localDecimal(value: String): String = value.replace('.', ',')
 
     private fun openRegistrationScreen() {
         screen = Screen.REGISTRATION
@@ -313,7 +360,7 @@ class MainActivity : Activity() {
                         deviceSettings = DeviceSettings()
                     }
                     showConnectedDevice(attempt, id, changedDevice)
-                    WorkingExchange(checkNotNull(transport), deviceSettings).run { event ->
+                    WorkingExchange(checkNotNull(transport), deviceSettings, readings = readings::get).run { event ->
                         updateExchange(attempt, event)
                     }
                     return@submit
@@ -389,7 +436,9 @@ class MainActivity : Activity() {
         when (event) {
             is ExchangeEvent.TelemetrySent -> {
                 val time = DateFormat.getTimeInstance().format(Date(event.timestampMillis))
-                telemetry.text = "$time · Отправлено 23,5 °C · 40 % · ${event.mode}"
+                val temperature = localDecimal(event.readings.temperature)
+                val humidity = localDecimal(event.readings.humidity)
+                telemetry.text = "$time · Отправлено $temperature °C · $humidity % · ${event.mode}"
                 recordEvent("Телеметрия отправлена · ${event.mode}", event.timestampMillis)
             }
             is ExchangeEvent.CommandHandled -> {

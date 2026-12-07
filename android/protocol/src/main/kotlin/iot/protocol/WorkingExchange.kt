@@ -46,7 +46,7 @@ class DeviceSettings {
 }
 
 sealed interface ExchangeEvent {
-    data class TelemetrySent(val timestampMillis: Long, val mode: String) : ExchangeEvent
+    data class TelemetrySent(val timestampMillis: Long, val mode: String, val readings: SensorReadings) : ExchangeEvent
     data class CommandHandled(
         val id: UInt,
         val opcode: Int,
@@ -62,6 +62,7 @@ class WorkingExchange(
     private val channel: WorkingChannel,
     private val settings: DeviceSettings,
     private val wallTimeMillis: () -> Long = System::currentTimeMillis,
+    private val readings: () -> SensorReadings = { SensorReadings.DEFAULT },
 ) {
     fun run(notify: (ExchangeEvent) -> Unit) = channel.use {
         val timer = ScheduledThreadPoolExecutor(1) { task ->
@@ -145,9 +146,10 @@ class WorkingExchange(
         private fun report() {
             val timestamp = wallTimeMillis()
             val mode = settings.mode
-            channel.send(0x30, telemetryPayload(timestamp, mode))
+            val sample = readings()
+            channel.send(0x30, telemetryPayload(timestamp, mode, sample))
             lastSentAt = System.nanoTime()
-            if (running) notify(ExchangeEvent.TelemetrySent(timestamp, mode))
+            if (running) notify(ExchangeEvent.TelemetrySent(timestamp, mode, sample))
         }
 
         // All changes to the schedule occur under the same lock as command application.
@@ -172,8 +174,8 @@ class WorkingExchange(
         }
     }
 
-    private fun telemetryPayload(timestamp: Long, mode: String): ByteArray {
-        val metrics = listOf("temperature" to "23.5", "humidity" to "40", "mode" to mode)
+    private fun telemetryPayload(timestamp: Long, mode: String, sample: SensorReadings): ByteArray {
+        val metrics = listOf("temperature" to sample.temperature, "humidity" to sample.humidity, "mode" to mode)
         val buffer = ByteArrayOutputStream()
         DataOutputStream(buffer).use { output ->
             output.writeLong(timestamp)

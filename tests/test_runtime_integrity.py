@@ -14,8 +14,6 @@ from tls_fixture import TLSFixture
 class RuntimeIntegrityTests(TLSFixture):
     # Проверяет уведомление и остановку работающего сервера после изменения защищённого файла.
     async def test_IT2_runtime_verifier_stops_service(self):
-        from contextlib import redirect_stderr
-        from io import StringIO
         from types import SimpleNamespace
 
         from cs_proto import verifier
@@ -58,8 +56,8 @@ class RuntimeIntegrityTests(TLSFixture):
         async def console(*_):
             await asyncio.Event().wait()
 
-        stderr = StringIO()
-        with (redirect_stderr(stderr), patch.object(Transport, 'start', start),
+        with (self.assertLogs('cs_proto.server', level='INFO') as server_logs,
+              patch.object(Transport, 'start', start),
               patch('cs_proto.server.console', console)):
             server = asyncio.create_task(serve(store, {
                 'port': 0, 'cert': self.cert, 'tls_key': self.key, 'checkpoint': str(checkpoint),
@@ -78,9 +76,13 @@ class RuntimeIntegrityTests(TLSFixture):
                     while not observer.execute('SELECT 1 FROM sensor_data LIMIT 1').fetchone():
                         await asyncio.sleep(0)
                     with (patch.object(sys, 'argv', args),
-                          patch.object(verifier, 'time', SimpleNamespace(sleep=tick))):
-                        with self.assertRaisesRegex(SystemExit, 'protected file mismatch'):
+                          patch.object(verifier, 'time', SimpleNamespace(sleep=tick)),
+                          self.assertLogs('cs_proto.verifier', level='INFO') as logs):
+                        with self.assertRaises(SystemExit) as failure:
                             verifier.main()
+                        self.assertEqual(failure.exception.code, 1)
+                    self.assertIn('checkpoint updated', '\n'.join(logs.output))
+                    self.assertIn('protected file mismatch', '\n'.join(logs.output))
                     self.assertEqual(sleeps, [60])
                     self.assertTrue(checkpoint.with_suffix('.failed').exists())
                     self.assertEqual(await reader.read(), b'')
@@ -90,7 +92,7 @@ class RuntimeIntegrityTests(TLSFixture):
             finally:
                 server.cancel()
                 await asyncio.gather(server, return_exceptions=True)
-        self.assertIn('Integrity check failed', stderr.getvalue())
+        self.assertIn('Integrity check failed', '\n'.join(server_logs.output))
         self.assertEqual(store.db.execute(
             'SELECT event FROM security_events ORDER BY id DESC LIMIT 1'
         ).fetchone(), ('verifier_failure',))
