@@ -1,0 +1,87 @@
+package iot.protocol
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class WorkingExchangeTest {
+    @Test
+    fun `first telemetry precedes server messages and uses the profile encoding`() {
+        val channel = Channel(Frame(0x60, byteArrayOf(0x22)))
+        assertThrows(ServerRejection::class.java) {
+            WorkingExchange(channel, DeviceSettings(), wallTimeMillis = { 1L }).run {}
+        }
+        assertEquals(0x30, channel.sent.single().type)
+        assertArrayEquals(
+            hex("0000000000000001030b0474656d706572617475726532332e35080268756d6964697479343004066d6f64656e6f726d616c"),
+            channel.sent.single().payload,
+        )
+        assertTrue(channel.closed)
+    }
+
+    @Test
+    fun `PING responds with PONG and commands preserve IDs and update only valid settings`() {
+        val settings = DeviceSettings()
+        val channel = Channel(
+            Frame(0x50, byteArrayOf()),
+            command("0000000101010132"),
+            command("00000002020105736c656570"),
+            command("0000000301010130"),
+            command("000000047f00"),
+            Frame(0x60, byteArrayOf(0x30)),
+            Frame(0x60, byteArrayOf(0x22)),
+        )
+        val events = mutableListOf<ExchangeEvent>()
+        val revoked = assertThrows(ServerRejection::class.java) {
+            WorkingExchange(channel, settings).run(events::add)
+        }
+        assertEquals(0x22, revoked.code)
+        assertEquals(listOf(0x30, 0x51, 0x41, 0x41, 0x41, 0x41), channel.sent.map { it.type })
+        assertTrue(channel.sent[1].payload.isEmpty())
+        val receipts = listOf("000000010000", "000000020000", "000000030200", "000000040100")
+        receipts.zip(channel.sent.drop(2)).forEach { (expected, actual) ->
+            assertArrayEquals(hex(expected), actual.payload)
+        }
+        assertEquals(2, settings.intervalSeconds)
+        assertEquals("sleep", settings.mode)
+        assertTrue(events.last() is ExchangeEvent.TelemetryRejected)
+    }
+
+    @Test
+    fun `interval validation accepts both limits and rejects malformed values`() {
+        val settings = DeviceSettings()
+        for ((value, seconds) in listOf("1" to 1, "3600" to 3600, "0002" to 2)) {
+            assertEquals(0, settings.apply(Command(1u, 1, listOf(value))))
+            assertEquals(seconds, settings.intervalSeconds)
+        }
+        for (invalid in listOf("", "0", "3601", "99999999999999999999", "-1", "+1", "2 ", "٢")) {
+            assertEquals(2, settings.apply(Command(1u, 1, listOf(invalid))))
+            assertEquals(2, settings.intervalSeconds)
+        }
+        assertEquals(2, settings.apply(Command(1u, 1, listOf("1", "2"))))
+        assertEquals(2, settings.apply(Command(1u, 2, listOf("Sleep"))))
+        assertEquals("normal", settings.mode)
+    }
+
+    @Test
+    fun `invalid COMMAND structure is fatal and receives a protocol error`() {
+        val channel = Channel(command("00000001020105736c"))
+        assertThrows(InvalidFrameException::class.java) {
+            WorkingExchange(channel, DeviceSettings()).run {}
+        }
+        assertEquals(listOf(0x30, 0x60), channel.sent.map { it.type })
+        assertArrayEquals(byteArrayOf(0x13), channel.sent.last().payload)
+        assertTrue(channel.closed)
+    }
+
+    private fun command(payload: String) = Frame(0x40, hex(payload))
+    private fun hex(value: String) = value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+    private class Channel(vararg frames: Frame) : WorkingChannel {
+        private val incoming = ArrayDeque(frames.toList())
+        val sent = mutableListOf<Frame>()
+        var closed = false
+        override fun readWorkingFrame(): Frame = incoming.removeFirst()
+        override fun send(type: Int, payload: ByteArray) { sent.add(Frame(type, payload.copyOf())) }
+        override fun close() { closed = true }
+    }
+}

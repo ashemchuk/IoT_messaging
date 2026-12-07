@@ -34,19 +34,19 @@ cs_proto. Часть 1
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
       -keyout runtime/tls.key -out runtime/tls.crt
     cat > runtime/server.json <<'JSON'
-    {
-      "host": "127.0.0.1",
-      "port": 8443,
-      "database": "runtime/iot.sqlite",
-      "cert": "runtime/tls.crt",
-      "tls_key": "runtime/tls.key",
-      "master_key": "runtime/master.key",
-      "integrity_key": "runtime/integrity.key",
-      "manifest": "runtime/control/manifest.json",
-      "checkpoint": "runtime/control/checkpoint.json",
-      "queue_size": 32,
-      "telemetry_quota": 100000
-    }
+{
+  "host": "127.0.0.1",
+  "port": 8443,
+  "database": "runtime/iot.sqlite",
+  "cert": "runtime/tls.crt",
+  "tls_key": "runtime/tls.key",
+  "master_key": "runtime/master.key",
+  "integrity_key": "runtime/integrity.key",
+  "manifest": "runtime/control/manifest.json",
+  "checkpoint": "runtime/control/checkpoint.json",
+  "queue_size": 32,
+  "telemetry_quota": 100000
+}
     JSON
     python -m cs_proto.server runtime/server.json --init
     python -m cs_proto.verifier manifest runtime/control/manifest.json \
