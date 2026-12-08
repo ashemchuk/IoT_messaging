@@ -111,6 +111,50 @@ class WorkingExchangeTest {
     }
 
     @Test
+    fun `sleep cancels scheduled telemetry but permits heartbeat and wake command`() {
+        val unexpectedPacket = CountDownLatch(1)
+        val sent = CopyOnWriteArrayList<Int>()
+        val channel = object : WorkingChannel {
+            @Volatile private var received = 0
+
+            override fun readWorkingFrame(): Frame = when (received++) {
+                0 -> command("0000000101010131")
+                1 -> command("00000002020105736c656570")
+                2 -> {
+                    assertFalse("Telemetry sent during sleep", unexpectedPacket.await(1500, TimeUnit.MILLISECONDS))
+                    Frame(0x50, byteArrayOf())
+                }
+                3 -> command("000000030201066e6f726d616c")
+                else -> Frame(0x60, byteArrayOf(0x22))
+            }
+
+            override fun send(type: Int, payload: ByteArray) {
+                if (type == 0x30 && received in 2..3) unexpectedPacket.countDown()
+                sent.add(type)
+            }
+
+            override fun close() {}
+        }
+
+        assertThrows(ServerRejection::class.java) {
+            WorkingExchange(channel, DeviceSettings()).run {}
+        }
+        assertEquals(listOf(0x30, 0x41, 0x41, 0x51, 0x41, 0x30), sent)
+    }
+
+    @Test
+    fun `reopening a session in sleep does not send initial telemetry`() {
+        val settings = DeviceSettings()
+        settings.apply(Command(1u, 2, listOf("sleep")))
+        val channel = Channel(Frame(0x50, byteArrayOf()), Frame(0x60, byteArrayOf(0x22)))
+
+        assertThrows(ServerRejection::class.java) {
+            WorkingExchange(channel, settings).run {}
+        }
+        assertEquals(listOf(0x51), channel.sent.map { it.type })
+    }
+
+    @Test
     fun `interval validation accepts both limits and rejects malformed values`() {
         val settings = DeviceSettings()
         for ((value, seconds) in listOf("1" to 1, "3600" to 3600, "0002" to 2)) {

@@ -124,17 +124,21 @@ class WorkingExchange(
         val writeFailure = AtomicReference<IOException?>()
 
         fun start() = synchronized(lock) {
-            report()
-            schedule()
+            if (settings.mode == "normal") {
+                report()
+                schedule()
+            }
         }
 
         fun command(command: Command) = synchronized(lock) {
             val oldInterval = settings.intervalSeconds
+            val oldMode = settings.mode
             val status = settings.apply(command)
             channel.send(0x41, FrameCodec.commandResultPayload(command.id, status))
             if (running) {
                 notify(ExchangeEvent.CommandHandled(command.id, command.opcode, status, settings.mode, settings.intervalSeconds))
-                if (oldInterval != settings.intervalSeconds) schedule()
+                if (oldMode != settings.mode && settings.mode == "normal") report()
+                if (oldMode != settings.mode || oldInterval != settings.intervalSeconds) schedule()
             }
         }
 
@@ -156,6 +160,8 @@ class WorkingExchange(
         private fun schedule() {
             next?.cancel(false)
             val version = ++scheduleVersion
+            next = null
+            if (settings.mode == "sleep") return
             val interval = TimeUnit.SECONDS.toNanos(settings.intervalSeconds.toLong())
             val remaining = (interval - (System.nanoTime() - lastSentAt)).coerceAtLeast(0)
             next = timer.schedule({

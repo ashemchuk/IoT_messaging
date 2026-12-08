@@ -38,7 +38,8 @@ certificate="cs-proto-${demo##*/}.crt"
 
 printf '\nСтенд готов: %s\n' "$demo"
 printf 'Терминал 1 (дождитесь checkpoint updated):\n  cd %q && ./scripts/verifier.sh\n' "$demo"
-printf 'Терминал 2:\n  cd %q && ./scripts/server.sh\n' "$demo"
+printf 'Терминал 2 (консоль команд сервера):\n  cd %q && ./scripts/server.sh 2> server.log\n' "$demo"
+printf 'Терминал 3 (после запуска сервера, просмотр логов):\n  cd %q && tail -f server.log\n' "$demo"
 printf 'Скопируйте публичный сертификат на запущенный эмулятор:\n  %q push %q %q\n' \
     "$adb_command" "$demo/runtime/tls.crt" "/sdcard/Download/$certificate"
 printf 'В консоли сервера выполните issue. В Android укажите 10.0.2.2, порт 8443, имя localhost и выберите %s.\n' "$certificate"

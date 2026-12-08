@@ -466,7 +466,8 @@ class MainActivity : Activity() {
     }
 
     private fun deviceStateText(mode: String, interval: Int): String =
-        "Режим: $mode · Интервал: $interval с"
+        if (mode == "sleep") "Режим: sleep · Телеметрия на паузе · Интервал: $interval с"
+        else "Режим: $mode · Интервал: $interval с"
 
     private fun recordEvent(message: String, timestamp: Long = System.currentTimeMillis()) {
         val time = DateFormat.getTimeInstance().format(Date(timestamp))
